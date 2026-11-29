@@ -1,0 +1,56 @@
+[package]
+name = "tef-modder"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Points an installed The Endless Forest 3 client at a server of your choice and makes it independent of Tale of Tales' servers."
+publish = false
+
+[lib]
+name = "tefmod"
+path = "src/lib.rs"
+
+# The GUI. No console window; all logic lives in the library.
+[[bin]]
+name = "tef-modder"
+path = "src/main.rs"
+
+# Scripting / test front end over the same library.
+[[bin]]
+name = "tef-modder-cli"
+path = "src/bin/cli.rs"
+
+[features]
+default = ["fetch"]
+# The explicit "Fetch originals from the web" button: the only network code in the program.
+fetch = ["dep:ureq"]
+
+[dependencies]
+sha2 = { version = "0.10", default-features = false }
+# rustls + ring + bundled webpki roots: static, no OS TLS stack needed (works under Wine).
+ureq = { version = "3.5", default-features = false, features = ["rustls"], optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

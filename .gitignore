@@ -1,0 +1,59 @@
+# ---- Build output ----
+/target/
+**/*.rs.bk
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.obj
+
+# ---- Game files: never commit anything from the client (copyrighted, and not needed to build) ----
+*.cgr
+*.q3d
+*.mp3
+*.ogg
+**/tefmod/
+serve/
+captures/
+# Anything copied out of an install for experiments
+/game/
+/scratch/
+
+# ---- Test / capture output (may contain machine names, IPs, hosts-file copies) ----
+/zero-contact/
+*.etl
+*.pcap
+*.pcapng
+*.log
+hosts-backup-*
+
+# ---- Local working notes (contain local paths) ----
+PROMPT.md
+CLAUDE.local.md
+.claude/
+
+# ---- App settings written at run time ----
+settings.ini
+
+# ---- Editors / IDEs ----
+.vscode/
+.idea/
+*.iml
+*.code-workspace
+.vs/
+*.suo
+*.user
+*.swp
+*.swo
+*~
+
+# ---- OS clutter ----
+Thumbs.db
+ehthumbs.db
+desktop.ini
+.DS_Store
+$RECYCLE.BIN/
+
+# ---- Python helpers some RE scripts may leave behind ----
+__pycache__/
+*.pyc
