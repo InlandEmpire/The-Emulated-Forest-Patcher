@@ -110,6 +110,21 @@ impl Server {
         Ok(Server { host, port: port.filter(|&p| p != 80) })
     }
 
+    /// What the user may type for a real client: like [`Server::parse`], but an HTTP port other than 80 is
+    /// refused. The game stores every download in a cache folder named after the host, and Windows does not allow
+    /// `:` in folder names, so with `host:port` the login fails ("Something went wrong. Please try again.") -
+    /// observed with tef-emulator. (`parse` still reads such addresses back from files patched earlier.)
+    pub fn parse_for_client(input: &str) -> Result<Server, String> {
+        let s = Server::parse(input)?;
+        if let Some(p) = s.port {
+            return Err(format!(
+                "port {p}: the game can only log in on port 80 (it names its cache folder after the server, and Windows does not allow ':' in folder names). Enter just '{}' and make the server answer HTTP on port 80.",
+                s.host
+            ));
+        }
+        Ok(s)
+    }
+
     /// `host` or `host:port` for HTTP URLs.
     pub fn http_authority(&self) -> String {
         match self.port {
@@ -316,6 +331,10 @@ mod tests {
         assert_eq!(Server::parse(" http://Forest.Example.org:8080/ ").unwrap(), Server { host: "forest.example.org".into(), port: Some(8080) });
         assert_eq!(Server::parse("127.0.0.1").unwrap(), Server { host: "127.0.0.1".into(), port: None });
         assert_eq!(Server::parse("10.0.0.2:80").unwrap().http_authority(), "10.0.0.2");
+        // What users may enter: no port other than 80.
+        assert!(Server::parse_for_client("forest.example.org:8080").unwrap_err().contains("port 80"));
+        assert_eq!(Server::parse_for_client("http://Forest.Example.org:80/").unwrap().http_authority(), "forest.example.org");
+        assert_eq!(Server::parse_for_client("136.38.0.1").unwrap().http_authority(), "136.38.0.1");
         for bad in ["", "   ", "http://", "https://x.org", "a/b", "300.1.1.1", "host:0", "host:99999", "-a.org", "a..b", "tale-of-tales.com", "www.Tale-of-Tales.com", "x@y", "1.2.3.4.5:"] {
             assert!(Server::parse(bad).is_err(), "{bad}");
         }

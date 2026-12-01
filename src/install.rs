@@ -131,6 +131,22 @@ pub fn is_wine() -> bool {
     false
 }
 
+/// The 8.3 short form of an existing path (`C:\PROGRA~2\...`), which is plain ASCII. None if unavailable (8.3
+/// names can be disabled per volume).
+#[cfg(windows)]
+pub fn short_path(p: &Path) -> Option<PathBuf> {
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+    let w = wide(&p.to_string_lossy());
+    let mut buf = vec![0u16; 1024];
+    let n = unsafe { GetShortPathNameW(w.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    (n > 0 && n < buf.len()).then(|| PathBuf::from(String::from_utf16_lossy(&buf[..n])))
+}
+
+#[cfg(not(windows))]
+pub fn short_path(_p: &Path) -> Option<PathBuf> {
+    None
+}
+
 /// ForestViewer.exe is a 32-bit exe without a manifest, so Windows applies UAC file virtualization to it: a copy of
 /// a game file under `%LOCALAPPDATA%\VirtualStore\<install path>` would shadow the real one. Returns such copies of
 /// the given relative paths (read-only check).

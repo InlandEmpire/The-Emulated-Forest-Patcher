@@ -259,7 +259,7 @@ mod gui {
     }
 
     fn on_apply(ui: &mut Ui) {
-        let server = match Server::parse(&get_text(ui.server)) {
+        let server = match Server::parse_for_client(&get_text(ui.server)) {
             Ok(s) => s,
             Err(e) => {
                 append_log(ui.log, &format!("Server: {e}"));
@@ -275,6 +275,33 @@ mod gui {
         let cfg = Config::new(server, is_checked(ui.offline));
         let folder = ui.source_folder.clone();
         let fetched = ui.fetched.clone();
+        if cfg.offline {
+            // A fresh install has never downloaded the startup files. Say what to do instead of a log line, so
+            // nobody "fixes" it by unticking local copies (which then needs files on the server).
+            let missing = sources::gather(&inst, folder.as_deref(), fetched.as_ref(), &mut |_| {}).missing();
+            if !missing.is_empty() {
+                append_log(ui.log, &format!("Missing originals: {}", missing.join(", ")));
+                message_box(
+                    ui.hwnd,
+                    &format!(
+                        "The game's original startup files are not on this PC yet (missing: {}).\n\nThis is normal on a fresh install. Press \"Fetch from web...\" to download them once from tale-of-tales.com, or \"Source folder...\" to pick a folder that has them, then Apply again.\n\nDon't untick \"Use local copies\" to get around this: the game would then ask your server for these files, and Connect does nothing unless the server provides them.",
+                        missing.join(", ")
+                    ),
+                    MB_OK | MB_ICONWARNING,
+                );
+                return;
+            }
+        } else {
+            let text = format!(
+                "\"Use local copies\" is off: the game will download its startup files from http://{}/TheEndlessForest/ every time it starts.\n\nYour server must provide these files (made with: tef-modder-cli export-serve <serve folder> --server {}). A standard tef-server container does not have them, and then the game starts but Connect does nothing.\n\nApply anyway?",
+                cfg.server.http_authority(),
+                cfg.server.host
+            );
+            if message_box(ui.hwnd, &text, MB_YESNO | MB_ICONWARNING) != IDYES {
+                append_log(ui.log, "Apply cancelled.");
+                return;
+            }
+        }
         append_log(ui.log, &format!("--- Apply: server {} ({}), game UDP port 25857", cfg.server.http_authority(), if cfg.offline { "offline bootstrap: local copies" } else { "bootstrap files from the server" }));
         if !cfg.offline {
             append_log(ui.log, "Note: in this mode your server must serve bootstrap files that point at itself, not the original ones (they contain tale-of-tales.com). Create them with: tef-modder-cli export-serve <serve folder> --server <host>");
@@ -594,7 +621,8 @@ mod gui {
             let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
             let mut r = RECT { left: 0, top: 0, right: (cw as f32 * scale) as i32, bottom: (ch as f32 * scale) as i32 };
             AdjustWindowRectEx(&mut r, style, 0, 0);
-            let hwnd = CreateWindowExW(0, class.as_ptr(), w("tef-modder").as_ptr(), style, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, std::ptr::null_mut(), std::ptr::null_mut(), hinst, std::ptr::null());
+            let title = format!("tef-modder {}", env!("CARGO_PKG_VERSION"));
+            let hwnd = CreateWindowExW(0, class.as_ptr(), w(&title).as_ptr(), style, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, std::ptr::null_mut(), std::ptr::null_mut(), hinst, std::ptr::null());
             MAIN_HWND = hwnd as usize;
 
             let st = SS_LEFT;
@@ -611,7 +639,7 @@ mod gui {
             let server_e = c("EDIT", "", ed, edge, 105, 47, 230, 23, ID_SERVER);
             let apply = c("BUTTON", "Apply", bt, 0, 342, 46, 98, 25, ID_APPLY);
             let restore = c("BUTTON", "Restore default", bt, 0, 446, 46, 102, 25, ID_RESTORE);
-            c("STATIC", "Host name, IPv4 or host:port (http:// is optional). A port applies to HTTP only (login, saving); game traffic always uses UDP port 25857.", st, 0, 105, 74, 443, 32, 0);
+            c("STATIC", "Host name or IPv4 address, no port (http:// is optional). The game always logs in on TCP port 80 and plays on UDP port 25857.", st, 0, 105, 74, 443, 32, 0);
 
             let offline = c("BUTTON", "Use local copies; never contact Tale of Tales", WS_TABSTOP | BS_AUTOCHECKBOX, 0, 105, 108, 443, 20, ID_OFFLINE);
 

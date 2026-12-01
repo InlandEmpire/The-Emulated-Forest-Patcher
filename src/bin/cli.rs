@@ -7,13 +7,14 @@ use tefmod::rules::{Config, Kind, Server};
 use tefmod::{patch, patcher, sources, util, TARGETS};
 
 const USAGE: &str = "tef-modder-cli <command>
+  --version                               print the version
   detect                                  find the installed client
   status   <install>                      state read from the files
   verify   <install>                      list remaining original-host references
-  apply    <install> --server HOST[:PORT] [--online] [--source DIR]
+  apply    <install> --server HOST [--online] [--source DIR]      (HOST = name or IPv4, no port)
   restore  <install>
   fetch    <install> [--yes]              download missing originals (the only network access)
-  export-serve <outdir> --server HOST[:PORT] [--install DIR] [--source DIR]
+  export-serve <outdir> --server HOST [--install DIR] [--source DIR]
                                           bootstrap files for a server in online mode
 developer:
   roundtrip <dir|file>...                 decrypt + re-encrypt every .cgr, must be byte-identical
@@ -36,6 +37,10 @@ fn main() -> ExitCode {
     };
     let pos = |i: usize| args.get(i).filter(|a| !a.starts_with("--")).map(PathBuf::from);
     let r: Result<(), String> = match cmd {
+        "--version" | "-V" | "version" => {
+            println!("tef-modder-cli {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         "detect" => match tefmod::install::detect() {
             Some((p, how)) => {
                 println!("{} ({how})", p.display());
@@ -64,7 +69,7 @@ fn main() -> ExitCode {
         }),
         "apply" => (|| {
             let inst = pos(1).ok_or(USAGE)?;
-            let server = Server::parse(&arg_value(&args, "--server").ok_or("--server is required")?)?;
+            let server = Server::parse_for_client(&arg_value(&args, "--server").ok_or("--server is required")?)?;
             let mut cfg = Config::new(server, !args.iter().any(|a| a == "--online"));
             if let Some(b) = arg_value(&args, "--local-base") {
                 cfg.local_base = b;
@@ -87,7 +92,7 @@ fn main() -> ExitCode {
         "fetch" => fetch(&args, pos(1)),
         "export-serve" => (|| {
             let out = pos(1).ok_or(USAGE)?;
-            let server = Server::parse(&arg_value(&args, "--server").ok_or("--server is required")?)?;
+            let server = Server::parse_for_client(&arg_value(&args, "--server").ok_or("--server is required")?)?;
             let cfg = Config::new(server, false);
             let inst = arg_value(&args, "--install").map(PathBuf::from).or_else(|| tefmod::install::detect().map(|d| d.0)).unwrap_or_default();
             let src = arg_value(&args, "--source").map(PathBuf::from);

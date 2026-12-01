@@ -294,6 +294,27 @@ fn any_local_base_length_is_reversible() {
 }
 
 #[test]
+fn non_ascii_game_folder_gets_an_ascii_path_or_a_clear_refusal() {
+    let fx = fixture("forêt-ñ");
+    let r = patcher::apply(&fx.dir, &fx.targets, &cfg("na.example.org", true), &fx.originals, &mut |_| {});
+    match tefmod::install::short_path(&fx.dir).filter(|p| p.to_string_lossy().is_ascii()) {
+        Some(_) => {
+            r.unwrap();
+            let a = CgrFile::parse(&read(&fx.dir, "engine/sub/A.cgr")).unwrap().body;
+            let refs = patch::local_refs(&a, fx.targets[0].sites);
+            assert!(!refs.is_empty());
+            for r in refs {
+                // The engine reads paths in the ANSI code page: what we write must be ASCII and must exist.
+                assert!(r.is_ascii(), "{r}");
+                assert!(Path::new(&r).is_file(), "{r} does not resolve to the local copy");
+            }
+            assert!(patcher::status(&fx.dir, &fx.targets).warnings.is_empty());
+        }
+        None => assert!(r.unwrap_err().to_string().contains("plain English letters")),
+    }
+}
+
+#[test]
 fn moved_install_is_reported_and_reapply_fixes_it() {
     let mut fx = fixture("moved");
     patcher::apply(&fx.dir, &fx.targets, &cfg("mv.example.org", true), &fx.originals, &mut |_| {}).unwrap();

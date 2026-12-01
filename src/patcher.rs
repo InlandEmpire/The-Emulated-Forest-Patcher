@@ -176,13 +176,43 @@ pub fn absolute_local_base(install: &Path) -> String {
     format!("{}\\{}", s.trim_end_matches('\\'), LOCAL_DIR.replace('/', "\\"))
 }
 
+/// Longest local-copy reference: it must fit the 260-byte `CHES` group-file field (with its NUL).
+const LONGEST_LOCAL_REL: &str = "\\patches\\WebBasedObjects3.4.cgr";
+
+/// The local-copies path in a form the 2012 engine can open. It reads paths as "ANSI" (the system code page),
+/// while this program would write UTF-8, so the path must be plain ASCII: a path with other characters (an
+/// accented user name, a non-English folder name) is replaced by its 8.3 short form, which is ASCII; if that is
+/// not available the Apply is refused rather than writing a path the game cannot open.
+pub fn engine_local_base(install: &Path) -> Result<String, String> {
+    let mut base = absolute_local_base(install);
+    if !base.is_ascii() {
+        let short = crate::install::short_path(install).map(|p| absolute_local_base(&p)).filter(|b| b.is_ascii());
+        match short {
+            Some(b) => base = b,
+            None => {
+                return Err(format!(
+                    "the game folder path contains characters the game engine cannot read ({}), and Windows has no short (8.3) name for it. Move or reinstall the game to a folder whose path uses only plain English letters, e.g. C:\\Games\\The Endless Forest 3",
+                    install.display()
+                ))
+            }
+        }
+    }
+    if base.len() + LONGEST_LOCAL_REL.len() + 1 > crate::patch::CHES_FILE_WIDTH {
+        return Err(format!("the game folder path is too long for the game's file references ({} characters); move the game to a shorter path", base.len()));
+    }
+    Ok(base)
+}
+
 /// Apply: point the install at `cfg.server`; with `cfg.offline`, static files come from local copies.
 /// `cfg.local_base` is replaced by the install's absolute local-copies path unless the caller set another one.
 pub fn apply(install: &Path, targets: &[Target], cfg: &Config, originals: &Originals, log: &mut dyn FnMut(String)) -> Result<Report, Error> {
     preflight(install)?;
     let mut cfg = cfg.clone();
-    if cfg.local_base == LOCAL_DIR {
-        cfg.local_base = absolute_local_base(install);
+    if cfg.local_base == LOCAL_DIR && cfg.offline {
+        cfg.local_base = engine_local_base(install).map_err(Error::Check)?;
+        if cfg.local_base != absolute_local_base(install) {
+            log(format!("note: the game folder path has non-ASCII characters; the game files refer to it by its short name {}", cfg.local_base));
+        }
     }
     let cfg = &cfg;
     let cands = candidate_configs(install, targets);

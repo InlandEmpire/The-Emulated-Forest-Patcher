@@ -12,15 +12,22 @@ local copies. GPL-3.0-only (contains code ported from tef-emulator's `tef-cgr`).
 repository or in the exe: the local copies are created at run time, in your game folder, from your own client's
 cache (or a folder you pick, or one explicit download).
 
+**Version:** shown in the window title (`tef-modder 0.2.0`) and by `tef-modder-cli --version`. When reporting a
+problem, include it. Changes per version: [CHANGELOG.md](CHANGELOG.md). Older versions should be replaced, and the
+game re-patched with **Apply** (it always starts from the original files, so re-applying is safe).
+
 ## Using it
 
 1. Run `tef-modder.exe`. It finds the game (registry uninstall entry `The Endless Forest_is1`, then
    `C:\Program Files (x86)\Tale of Tales\The Endless Forest 3`, otherwise **Browse...**).
-2. **Server**: host name, IPv4 or `host:port` (`http://` and a trailing `/` are accepted). A port only applies to
-   HTTP (login / saving); the game's DirectPlay traffic always uses UDP **25857** (fixed in the graphs).
+2. **Server**: host name or IPv4 address, **no port** (`http://` and a trailing `/` are accepted). The game logs in
+   on TCP **80** and plays on UDP **25857** (fixed in the graphs). Other HTTP ports are refused: the game names its
+   download cache folder after the server, Windows does not allow `:` in folder names, and the login then fails
+   ("Something went wrong").
 3. **Use local copies; never contact Tale of Tales** (on by default). Needs the four originals; the line under it
-   says where they come from. If one is missing: **Source folder...** (e.g. `tef-emulator\serve`) or
-   **Fetch from web...** (asks first; see below).
+   says where they come from. A fresh install usually has none (the game never downloaded them): Apply then says
+   so and points to **Fetch from web...** (asks first; see below) or **Source folder...** (e.g. `tef-emulator\serve`).
+   Don't untick the box to get around it (see "Local copies off").
 4. **Apply**. The game folder is in Program Files, so Windows will deny access: tef-modder shows the exact path and
    offers to restart itself as administrator (real Windows only). The game must be closed.
 5. The status line is read from the files themselves: `Original`, `Patched -> <host>, offline bootstrap`,
@@ -36,7 +43,23 @@ does not exist yet. Nothing is sent.
 ### Local copies off ("bootstrap from your server")
 Then the graphs fetch the bootstrap files from `http://<your host>/TheEndlessForest/...`. Your server must then serve
 copies that point at itself: the originals contain `tale-of-tales.com`. Create them with
-`tef-modder-cli export-serve <serve dir> --server <host>` (tested with `tef-server --serve <dir>`).
+`tef-modder-cli export-serve <serve dir> --server <host>` (tested with `tef-server --serve <dir>`). A standard
+tef-server container does not have them; the GUI asks for confirmation before applying this mode.
+
+## Troubleshooting: Connect does nothing
+The server address shown in the game changes as soon as the patch is applied, but the game only starts networking
+after it has loaded its startup files (`WebBasedObjects3.4.cgr` -> `server_ip.txt`). If that fails, or the server's
+game port is unreachable, Connect silently does nothing.
+1. tef-modder's status line on that PC must say `Patched -> <address>, offline bootstrap` with **no port**, and
+   `References to original hosts: 0`. `bootstrap from <address>` means "Use local copies" was off: re-apply with it
+   on (use **Fetch from web** if the originals are missing).
+2. The server log while the player clicks Connect: no line at all from their address means the packets don't
+   arrive (or step 1); `GET /TheEndlessForest/patches/...` answered 404 means local copies were off.
+3. From the player's PC: `powershell -ExecutionPolicy Bypass -File tools\check-server.ps1 -Server <address>` (in
+   tef-emulator) tests TCP 80 and UDP 25857 with the game's own packets.
+4. Game folder path with non-English characters: the engine reads paths in the old Windows code page, so tef-modder
+   writes the 8.3 short form of such a path (or refuses if the drive has no short names). Re-apply with the current
+   version if an older one patched that install.
 
 ### Where the local copies came from during development
 The client's own web cache, `%APPDATA%\Quest3D\The Endless Forest 3_<id>\Cache\Web\Tale-of-Tales.com\TheEndlessForest\`
@@ -45,7 +68,7 @@ download was made. The "Fetch from web" code was compiled but **never run** (see
 
 Source order: (0) pristine copies kept by an earlier Apply in `tefmod\original\bootstrap\`, (1) client web cache,
 (2) the folder you picked, (3) Fetch. Fetch = one HTTPS GET per missing file to `https://tale-of-tales.com/TheEndlessForest/...`
-(redirects followed, User-Agent `tef-modder/0.1.0 (one-time fetch ...)`, one retry, 8 MB limit, magic/size/SHA-256
+(redirects followed, User-Agent `tef-modder/<version> (one-time fetch ...)`, one retry, 8 MB limit, magic/size/SHA-256
 checked), only after a Yes in a confirmation listing the URLs. It is the only network code in the program
 (`src/fetch.rs`, ureq + rustls with bundled roots - no OS TLS, so it does not depend on Wine's TLS).
 
@@ -162,7 +185,7 @@ embedded by `build.rs`. Outputs `target\release\tef-modder.exe` (GUI) and `tef-m
 `cargo test` (no network, no game needed; with the game installed they also patch and reverse every real target
 in memory). GUI: raw Win32 via `windows-sys`, no framework.
 
-CLI: `tef-modder-cli detect | status <dir> | verify <dir> | apply <dir> --server H [--online] [--source DIR] |
+CLI (`H` = host or IPv4, no port): `tef-modder-cli detect | status <dir> | verify <dir> | apply <dir> --server H [--online] [--source DIR] |
 restore <dir> | fetch <dir> [--yes] | export-serve <out> --server H` plus developer commands `roundtrip`, `scan`,
 `gen-table`.
 

@@ -1,6 +1,6 @@
 [package]
 name = "tef-modder"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "GPL-3.0-only"
 description = "Points an installed The Endless Forest 3 client at a server of your choice and makes it independent of Tale of Tales' servers."
