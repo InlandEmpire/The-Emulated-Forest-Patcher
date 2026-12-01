@@ -1,34 +1,27 @@
 [package]
-name = "tef-modder"
-version = "0.2.0"
+name = "deermuda-client-patcher"
+version = "0.3.0"
 edition = "2021"
 license = "GPL-3.0-only"
-description = "Points an installed The Endless Forest 3 client at a server of your choice and makes it independent of Tale of Tales' servers."
+description = "Points your installed copy of The Endless Forest 3 at a Deermuda server of your choice; Restore puts every file back byte for byte."
 publish = false
 
 [lib]
-name = "tefmod"
+name = "deermuda_patcher"
 path = "src/lib.rs"
 
 # The GUI. No console window; all logic lives in the library.
 [[bin]]
-name = "tef-modder"
+name = "deermuda-client-patcher"
 path = "src/main.rs"
 
 # Scripting / test front end over the same library.
 [[bin]]
-name = "tef-modder-cli"
+name = "deermuda-client-patcher-cli"
 path = "src/bin/cli.rs"
-
-[features]
-default = ["fetch"]
-# The explicit "Fetch originals from the web" button: the only network code in the program.
-fetch = ["dep:ureq"]
 
 [dependencies]
 sha2 = { version = "0.10", default-features = false }
-# rustls + ring + bundled webpki roots: static, no OS TLS stack needed (works under Wine).
-ureq = { version = "3.5", default-features = false, features = ["rustls"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

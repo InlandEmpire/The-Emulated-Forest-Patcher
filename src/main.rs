@@ -1,11 +1,11 @@
-//! tef-modder GUI: one small fixed-size raw Win32 window. Contains no patching logic: every button runs a function
-//! of the `tefmod` library on a worker thread and shows what it logs.
+//! Deermuda-Client-Patcher GUI: one small fixed-size raw Win32 window. Contains no patching logic: every button runs
+//! a function of the `deermuda_patcher` library on a worker thread and shows what it logs.
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
 #[cfg(not(windows))]
 fn main() {
-    eprintln!("tef-modder is a Windows program (it also runs under Wine). Use tef-modder-cli on other systems.");
+    eprintln!("Deermuda-Client-Patcher is a Windows program (it also runs under Wine). Use deermuda-client-patcher-cli on other systems.");
 }
 
 #[cfg(windows)]
@@ -19,12 +19,12 @@ mod gui {
     use std::ffi::c_void;
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
-    use tefmod::patcher::{self, Error};
-    use tefmod::rules::{Config, Server};
-    use tefmod::settings::Settings;
-    use tefmod::sources::{self, Originals};
-    use tefmod::symbol::{self, SymbolCheck};
-    use tefmod::{install, TARGETS};
+    use deermuda_patcher::patcher::{self, Error};
+    use deermuda_patcher::rules::{Config, Server};
+    use deermuda_patcher::settings::Settings;
+    use deermuda_patcher::sources;
+    use deermuda_patcher::symbol::{self, SymbolCheck};
+    use deermuda_patcher::{install, TARGETS};
     use windows_sys::Win32::Foundation::*;
     use windows_sys::Win32::Graphics::Gdi::*;
     use windows_sys::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
@@ -39,9 +39,7 @@ mod gui {
     const ID_SERVER: u16 = 103;
     const ID_APPLY: u16 = 104;
     const ID_RESTORE: u16 = 105;
-    const ID_OFFLINE: u16 = 106;
     const ID_FOLDER: u16 = 107;
-    const ID_FETCH: u16 = 108;
     const ID_SYMBOL: u16 = 109;
     const ID_VERIFY: u16 = 110;
 
@@ -50,8 +48,6 @@ mod gui {
     const BN_CLICKED: u32 = 0;
     const EN_CHANGE: u32 = 0x0300;
     const EN_KILLFOCUS: u32 = 0x0200;
-    const BM_GETCHECK: u32 = 0x00F0;
-    const BM_SETCHECK: u32 = 0x00F1;
     const EM_SETLIMITTEXT: u32 = 0x00C5;
     const EM_SETSEL: u32 = 0x00B1;
     const EM_REPLACESEL: u32 = 0x00C2;
@@ -60,13 +56,11 @@ mod gui {
     const ES_AUTOVSCROLL: u32 = 0x0040;
     const ES_READONLY: u32 = 0x0800;
     const BS_PUSHBUTTON: u32 = 0;
-    const BS_AUTOCHECKBOX: u32 = 3;
     const SS_LEFT: u32 = 0;
     const SS_ENDELLIPSIS: u32 = 0x4000;
     const SS_PATHELLIPSIS: u32 = 0x8000;
     const MB_OK: u32 = 0;
     const MB_YESNO: u32 = 4;
-    const MB_ICONQUESTION: u32 = 0x20;
     const MB_ICONWARNING: u32 = 0x30;
     const IDYES: i32 = 6;
     const BIF_RETURNONLYFSDIRS: u32 = 0x1;
@@ -82,7 +76,6 @@ mod gui {
         Status { summary: String, warnings: Vec<String> },
         Refs(usize),
         Originals(String),
-        Fetched(Originals),
         AccessDenied(PathBuf),
         Done,
     }
@@ -103,7 +96,6 @@ mod gui {
         hwnd: HWND,
         install: HWND,
         server: HWND,
-        offline: HWND,
         originals: HWND,
         symbol: HWND,
         status: HWND,
@@ -112,7 +104,6 @@ mod gui {
         apply: HWND,
         buttons: Vec<HWND>,
         source_folder: Option<PathBuf>,
-        fetched: Option<Originals>,
         busy: bool,
         scale: f32,
     }
@@ -160,22 +151,17 @@ mod gui {
     }
 
     fn message_box(hwnd: HWND, text: &str, flags: u32) -> i32 {
-        unsafe { MessageBoxW(hwnd, w(text).as_ptr(), w("tef-modder").as_ptr(), flags) }
+        unsafe { MessageBoxW(hwnd, w(text).as_ptr(), w("Deermuda-Client-Patcher").as_ptr(), flags) }
     }
 
     fn install_path(ui: &Ui) -> PathBuf {
         PathBuf::from(get_text(ui.install).trim())
     }
 
-    fn is_checked(h: HWND) -> bool {
-        unsafe { SendMessageW(h, BM_GETCHECK, 0, 0) == 1 }
-    }
-
     fn save_settings(ui: &Ui) {
         let s = Settings {
             install: get_text(ui.install).trim().to_string(),
             server: get_text(ui.server).trim().to_string(),
-            offline: is_checked(ui.offline),
             source_folder: ui.source_folder.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
             symbol: get_text(ui.symbol).trim().to_string(),
         };
@@ -209,8 +195,8 @@ mod gui {
         post(Msg::Log(s));
     }
 
-    fn originals_label(install: &Path, folder: Option<&Path>, fetched: Option<&Originals>) -> String {
-        let o = sources::gather(install, folder, fetched, &mut |_| {});
+    fn originals_label(install: &Path, folder: Option<&Path>) -> String {
+        let o = sources::gather(install, folder, &mut |_| {});
         let missing = o.missing();
         if missing.is_empty() {
             let mut kinds: Vec<&str> = o
@@ -221,10 +207,8 @@ mod gui {
                         "kept copies"
                     } else if v.source.starts_with("client") {
                         "client web cache"
-                    } else if v.source.starts_with("chosen") {
-                        "chosen folder"
                     } else {
-                        "web"
+                        "chosen folder"
                     }
                 })
                 .collect();
@@ -237,7 +221,7 @@ mod gui {
     }
 
     /// Status + verify + originals, read from the files.
-    fn refresh_job(install: PathBuf, folder: Option<PathBuf>, fetched: Option<Originals>) -> impl FnOnce() + Send + 'static {
+    fn refresh_job(install: PathBuf, folder: Option<PathBuf>) -> impl FnOnce() + Send + 'static {
         move || {
             if !install::is_valid_install(&install) {
                 post(Msg::Status { summary: "no game folder selected".into(), warnings: vec![install::explain_invalid(&install)] });
@@ -246,7 +230,7 @@ mod gui {
             }
             let st = patcher::status(&install, TARGETS);
             post(Msg::Status { summary: st.summary, warnings: st.warnings });
-            post(Msg::Originals(originals_label(&install, folder.as_deref(), fetched.as_ref())));
+            post(Msg::Originals(originals_label(&install, folder.as_deref())));
             post(Msg::Refs(patcher::verify(&install).len()));
         }
     }
@@ -272,53 +256,34 @@ mod gui {
             return;
         }
         save_settings(ui);
-        let cfg = Config::new(server, is_checked(ui.offline));
+        let cfg = Config::new(server);
         let folder = ui.source_folder.clone();
-        let fetched = ui.fetched.clone();
-        if cfg.offline {
-            // A fresh install has never downloaded the startup files. Say what to do instead of a log line, so
-            // nobody "fixes" it by unticking local copies (which then needs files on the server).
-            let missing = sources::gather(&inst, folder.as_deref(), fetched.as_ref(), &mut |_| {}).missing();
-            if !missing.is_empty() {
-                append_log(ui.log, &format!("Missing originals: {}", missing.join(", ")));
-                message_box(
-                    ui.hwnd,
-                    &format!(
-                        "The game's original startup files are not on this PC yet (missing: {}).\n\nThis is normal on a fresh install. Press \"Fetch from web...\" to download them once from tale-of-tales.com, or \"Source folder...\" to pick a folder that has them, then Apply again.\n\nDon't untick \"Use local copies\" to get around this: the game would then ask your server for these files, and Connect does nothing unless the server provides them.",
-                        missing.join(", ")
-                    ),
-                    MB_OK | MB_ICONWARNING,
-                );
-                return;
-            }
-        } else {
-            let text = format!(
-                "\"Use local copies\" is off: the game will download its startup files from http://{}/TheEndlessForest/ every time it starts.\n\nYour server must provide these files (made with: tef-modder-cli export-serve <serve folder> --server {}). A standard tef-server container does not have them, and then the game starts but Connect does nothing.\n\nApply anyway?",
-                cfg.server.http_authority(),
-                cfg.server.host
+        // A fresh install has never downloaded the startup files. Say what to do instead of a log line.
+        let missing = sources::gather(&inst, folder.as_deref(), &mut |_| {}).missing();
+        if !missing.is_empty() {
+            append_log(ui.log, &format!("Missing originals: {}", missing.join(", ")));
+            message_box(
+                ui.hwnd,
+                &format!(
+                    "The game's original startup files are not on this PC yet (missing: {}).\n\nThis is normal on a fresh install: start the game once with an internet connection so it downloads them, then close it and Apply again. Or press \"Source folder...\" to pick a folder on this PC that has them.",
+                    missing.join(", ")
+                ),
+                MB_OK | MB_ICONWARNING,
             );
-            if message_box(ui.hwnd, &text, MB_YESNO | MB_ICONWARNING) != IDYES {
-                append_log(ui.log, "Apply cancelled.");
-                return;
-            }
+            return;
         }
-        append_log(ui.log, &format!("--- Apply: server {} ({}), game UDP port 25857", cfg.server.http_authority(), if cfg.offline { "offline bootstrap: local copies" } else { "bootstrap files from the server" }));
-        if !cfg.offline {
-            append_log(ui.log, "Note: in this mode your server must serve bootstrap files that point at itself, not the original ones (they contain tale-of-tales.com). Create them with: tef-modder-cli export-serve <serve folder> --server <host>");
-        }
+        append_log(ui.log, &format!("--- Apply: server {}, game UDP port 25857", cfg.server.http_authority()));
         start_job(ui, move || {
-            let originals = sources::gather(&inst, folder.as_deref(), fetched.as_ref(), &mut worker_log);
-            if cfg.offline {
-                for (k, v) in &originals.files {
-                    worker_log(format!("original {k}: {}", v.source));
-                }
+            let originals = sources::gather(&inst, folder.as_deref(), &mut worker_log);
+            for (k, v) in &originals.files {
+                worker_log(format!("original {k}: {}", v.source));
             }
             match patcher::apply(&inst, TARGETS, &cfg, &originals, &mut worker_log) {
-                Ok(r) if r.remaining == 0 => worker_log("Apply finished: no references to Tale of Tales hosts remain.".into()),
-                Ok(r) => worker_log(format!("Apply finished, but {} reference(s) remain (see above).", r.remaining)),
+                Ok(r) if r.remaining == 0 => worker_log(format!("Apply finished: the game now uses {}. The Network page in the game's menu shows it.", cfg.server.host)),
+                Ok(r) => worker_log(format!("Apply finished, but the game still uses {} original host reference(s) (see above).", r.remaining)),
                 Err(e) => report_error(&e),
             }
-            refresh_job(inst, folder, fetched)();
+            refresh_job(inst, folder)();
         });
     }
 
@@ -329,19 +294,19 @@ mod gui {
             return;
         }
         append_log(ui.log, "--- Restore default");
-        let (folder, fetched) = (ui.source_folder.clone(), ui.fetched.clone());
+        let folder = ui.source_folder.clone();
         start_job(ui, move || {
             match patcher::restore(&inst, TARGETS, &mut worker_log) {
                 Ok(_) => worker_log("Restore finished: every patched file is byte-identical to the original (SHA-256 checked).".into()),
                 Err(e) => report_error(&e),
             }
-            refresh_job(inst, folder, fetched)();
+            refresh_job(inst, folder)();
         });
     }
 
     fn on_verify(ui: &mut Ui) {
         let inst = install_path(ui);
-        append_log(ui.log, "--- Verify: scanning every graph and local copy for original hosts");
+        append_log(ui.log, "--- Verify: scanning every graph and local copy for original hosts the game uses (text the player reads is left as the game ships it and not counted)");
         start_job(ui, move || {
             let hits = patcher::verify(&inst);
             for (f, h) in hits.iter().take(300) {
@@ -390,60 +355,19 @@ mod gui {
                 append_log(ui.log, &install::explain_invalid(&p));
             }
             save_settings(ui);
-            let job = refresh_job(p, ui.source_folder.clone(), ui.fetched.clone());
+            let job = refresh_job(p, ui.source_folder.clone());
             start_job(ui, job);
         }
     }
 
     fn on_folder(ui: &mut Ui) {
-        if let Some(p) = browse_folder(ui.hwnd, "Folder with the original bootstrap files (e.g. the emulator's serve\\TheEndlessForest)") {
+        if let Some(p) = browse_folder(ui.hwnd, "Folder on this PC with the game's original startup files") {
             append_log(ui.log, &format!("Source folder: {}", p.display()));
             ui.source_folder = Some(p);
             save_settings(ui);
-            let job = refresh_job(install_path(ui), ui.source_folder.clone(), ui.fetched.clone());
+            let job = refresh_job(install_path(ui), ui.source_folder.clone());
             start_job(ui, job);
         }
-    }
-
-    #[cfg(feature = "fetch")]
-    fn on_fetch(ui: &mut Ui) {
-        let inst = install_path(ui);
-        let have = sources::gather(&inst, ui.source_folder.as_deref(), ui.fetched.as_ref(), &mut |_| {});
-        let missing = have.missing();
-        if missing.is_empty() {
-            append_log(ui.log, "All originals are already available locally; nothing to fetch.");
-            return;
-        }
-        let urls = tefmod::fetch::urls(&missing);
-        let text = format!(
-            "Download these {} file(s) once from tale-of-tales.com over HTTPS?\n\n{}\n\nThis is the only time tef-modder connects to the internet. The files are checked and kept in the game folder (tefmod\\original\\bootstrap) so this is never needed again.",
-            urls.len(),
-            urls.join("\n")
-        );
-        if message_box(ui.hwnd, &text, MB_YESNO | MB_ICONQUESTION) != IDYES {
-            append_log(ui.log, "Fetch cancelled.");
-            return;
-        }
-        append_log(ui.log, "--- Fetch originals from the web");
-        let folder = ui.source_folder.clone();
-        let names: Vec<&'static str> = missing;
-        start_job(ui, move || {
-            let got = tefmod::fetch::fetch(&names, &mut worker_log);
-            for (rel, ob) in &got.files {
-                let p = tefmod::util::join_rel(&inst, &format!("{}/{rel}", sources::PRISTINE_DIR));
-                match tefmod::util::write_new(&p, &ob.data) {
-                    Ok(_) => worker_log(format!("stored {}", p.display())),
-                    Err(e) => worker_log(format!("could not store {} ({e}); kept in memory for this session", p.display())),
-                }
-            }
-            post(Msg::Fetched(got.clone()));
-            post(Msg::Originals(originals_label(&inst, folder.as_deref(), Some(&got))));
-        });
-    }
-
-    #[cfg(not(feature = "fetch"))]
-    fn on_fetch(ui: &mut Ui) {
-        append_log(ui.log, "This build has no web fetch.");
     }
 
     fn on_symbol_changed(ui: &mut Ui) {
@@ -463,7 +387,7 @@ mod gui {
             append_log(ui.log, "Under Wine: make the game folder writable for your user (no elevation exists there).");
             return;
         }
-        let text = format!("Windows denied access to:\n{}\n\nChanging the game folder needs administrator rights. Restart tef-modder as administrator?", p.display());
+        let text = format!("Windows denied access to:\n{}\n\nChanging the game folder needs administrator rights. Restart Deermuda-Client-Patcher as administrator?", p.display());
         if message_box(ui.hwnd, &text, MB_YESNO | MB_ICONWARNING) == IDYES {
             save_settings(ui);
             if let Ok(exe) = std::env::current_exe() {
@@ -495,13 +419,8 @@ mod gui {
                         append_log(ui.log, &format!("warning: {wn}"));
                     }
                 }
-                Msg::Refs(n) => set_text(ui.refs, &if n == usize::MAX { String::new() } else { format!("References to original hosts: {n}") }),
+                Msg::Refs(n) => set_text(ui.refs, &if n == usize::MAX { String::new() } else { format!("Original hosts the game still uses: {n}") }),
                 Msg::Originals(s) => set_text(ui.originals, &s),
-                Msg::Fetched(o) => {
-                    let mut all = ui.fetched.take().unwrap_or_default();
-                    all.files.extend(o.files);
-                    ui.fetched = Some(all);
-                }
                 Msg::AccessDenied(p) => on_access_denied(ui, &p),
                 Msg::Done => set_busy(ui, false),
             });
@@ -519,7 +438,6 @@ mod gui {
                     (ID_VERIFY, BN_CLICKED) => on_verify(ui),
                     (ID_BROWSE, BN_CLICKED) => on_browse(ui),
                     (ID_FOLDER, BN_CLICKED) => on_folder(ui),
-                    (ID_FETCH, BN_CLICKED) => on_fetch(ui),
                     (ID_SERVER, EN_CHANGE) => {
                         let busy = ui.busy;
                         set_busy(ui, busy);
@@ -529,7 +447,7 @@ mod gui {
                         let p = install_path(ui);
                         if !ui.busy && install::is_valid_install(&p) {
                             save_settings(ui);
-                            let job = refresh_job(p, ui.source_folder.clone(), ui.fetched.clone());
+                            let job = refresh_job(p, ui.source_folder.clone());
                             start_job(ui, job);
                         }
                     }
@@ -587,7 +505,7 @@ mod gui {
         unsafe {
             CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
             let hinst = GetModuleHandleW(std::ptr::null());
-            let class = w("tef-modder-main");
+            let class = w("deermuda-client-patcher-main");
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 style: CS_HREDRAW | CS_VREDRAW,
@@ -621,7 +539,7 @@ mod gui {
             let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
             let mut r = RECT { left: 0, top: 0, right: (cw as f32 * scale) as i32, bottom: (ch as f32 * scale) as i32 };
             AdjustWindowRectEx(&mut r, style, 0, 0);
-            let title = format!("tef-modder {}", env!("CARGO_PKG_VERSION"));
+            let title = format!("Deermuda-Client-Patcher {}", env!("CARGO_PKG_VERSION"));
             let hwnd = CreateWindowExW(0, class.as_ptr(), w(&title).as_ptr(), style, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, std::ptr::null_mut(), std::ptr::null_mut(), hinst, std::ptr::null());
             MAIN_HWND = hwnd as usize;
 
@@ -641,21 +559,18 @@ mod gui {
             let restore = c("BUTTON", "Restore default", bt, 0, 446, 46, 102, 25, ID_RESTORE);
             c("STATIC", "Host name or IPv4 address, no port (http:// is optional). The game always logs in on TCP port 80 and plays on UDP port 25857.", st, 0, 105, 74, 443, 32, 0);
 
-            let offline = c("BUTTON", "Use local copies; never contact Tale of Tales", WS_TABSTOP | BS_AUTOCHECKBOX, 0, 105, 108, 443, 20, ID_OFFLINE);
+            let originals = c("STATIC", "Originals: ...", st | SS_ENDELLIPSIS, 0, 105, 114, 336, 18, 0);
+            let folder = c("BUTTON", "Source folder...", bt, 0, 446, 110, 102, 24, ID_FOLDER);
 
-            let originals = c("STATIC", "Originals: ...", st | SS_ENDELLIPSIS, 0, 105, 135, 232, 18, 0);
-            let folder = c("BUTTON", "Source folder...", bt, 0, 342, 131, 98, 24, ID_FOLDER);
-            let fetch = c("BUTTON", "Fetch from web...", bt, 0, 446, 131, 102, 24, ID_FETCH);
+            c("STATIC", "Symbol (pictogram):", st, 0, 12, 147, 110, 18, 0);
+            let symbol_e = c("EDIT", "", ed, edge, 125, 144, 60, 23, ID_SYMBOL);
+            c("STATIC", "4 letters - not sent anywhere yet", st, 0, 193, 147, 300, 18, 0);
 
-            c("STATIC", "Symbol (pictogram):", st, 0, 12, 168, 110, 18, 0);
-            let symbol_e = c("EDIT", "", ed, edge, 125, 165, 60, 23, ID_SYMBOL);
-            c("STATIC", "4 letters - not sent anywhere yet", st, 0, 193, 168, 300, 18, 0);
+            let status = c("STATIC", "Status: reading the game files...", st | SS_PATHELLIPSIS, 0, 12, 182, 536, 18, 0);
+            let refs = c("STATIC", "", st, 0, 12, 204, 420, 18, 0);
+            let verify = c("BUTTON", "Verify", bt, 0, 462, 199, 86, 24, ID_VERIFY);
 
-            let status = c("STATIC", "Status: reading the game files...", st | SS_PATHELLIPSIS, 0, 12, 203, 536, 18, 0);
-            let refs = c("STATIC", "", st, 0, 12, 225, 420, 18, 0);
-            let verify = c("BUTTON", "Verify", bt, 0, 462, 220, 86, 24, ID_VERIFY);
-
-            let log = c("EDIT", "", WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY, edge, 12, 252, 536, 236, 0);
+            let log = c("EDIT", "", WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY, edge, 12, 231, 536, 257, 0);
 
             SendMessageW(symbol_e, EM_SETLIMITTEXT, 8, 0);
             LOG_HWND.with(|c| c.set(log as usize));
@@ -672,32 +587,29 @@ mod gui {
             set_text(install_e, &inst.display().to_string());
             set_text(server_e, &s.server);
             set_text(symbol_e, &s.symbol);
-            SendMessageW(offline, BM_SETCHECK, if s.offline { 1 } else { 0 }, 0);
             let source_folder = (!s.source_folder.is_empty()).then(|| PathBuf::from(&s.source_folder));
 
             let mut ui = Ui {
                 hwnd,
                 install: install_e,
                 server: server_e,
-                offline,
                 originals,
                 symbol: symbol_e,
                 status,
                 refs,
                 log,
                 apply,
-                buttons: vec![browse, restore, folder, fetch, verify, offline],
+                buttons: vec![browse, restore, folder, verify],
                 source_folder,
-                fetched: None,
                 busy: false,
                 scale,
             };
             let _ = ui.scale;
-            append_log(log, &format!("tef-modder {} - game folder: {} ({how})", env!("CARGO_PKG_VERSION"), inst.display()));
+            append_log(log, &format!("Deermuda-Client-Patcher {} - game folder: {} ({how})", env!("CARGO_PKG_VERSION"), inst.display()));
             if install::is_wine() {
                 append_log(log, "Running under Wine.");
             }
-            let job = refresh_job(inst, ui.source_folder.clone(), None);
+            let job = refresh_job(inst, ui.source_folder.clone());
             start_job(&mut ui, job);
             UI.with(|u| *u.borrow_mut() = Some(ui));
 

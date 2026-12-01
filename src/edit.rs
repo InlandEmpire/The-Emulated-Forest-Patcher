@@ -177,7 +177,7 @@ mod tests {
     fn grow_and_shrink_keep_structure() {
         let b = sample();
         check_structure(&b, None).unwrap();
-        for new in [&b"x\0"[..], b"tefmod/local/TheEndlessForest/patches/WebInterface3.4.cgr-and-a-much-longer-tail\0"] {
+        for new in [&b"x\0"[..], b"deermuda/local/TheEndlessForest/patches/WebInterface3.4.cgr-and-a-much-longer-tail\0"] {
             let cs = chunks(&b);
             let st = find(&b, b"STVA");
             let out = apply(&b, &cs, vec![Edit::Value { chunk_off: st.off, new: new.to_vec() }]).unwrap();

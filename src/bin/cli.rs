@@ -1,21 +1,18 @@
-//! tef-modder-cli: the same operations as the GUI, for scripting and tests, plus developer tools.
+//! deermuda-client-patcher-cli: the same operations as the GUI, for scripting and tests, plus developer tools.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use tefmod::cgr::CgrFile;
-use tefmod::rules::{Config, Kind, Server};
-use tefmod::{patch, patcher, sources, util, TARGETS};
+use deermuda_patcher::cgr::CgrFile;
+use deermuda_patcher::rules::{Config, Kind, Server};
+use deermuda_patcher::{patch, patcher, sources, util, TARGETS};
 
-const USAGE: &str = "tef-modder-cli <command>
+const USAGE: &str = "deermuda-client-patcher-cli <command>
   --version                               print the version
   detect                                  find the installed client
   status   <install>                      state read from the files
-  verify   <install>                      list remaining original-host references
-  apply    <install> --server HOST [--online] [--source DIR]      (HOST = name or IPv4, no port)
+  verify   <install>                      list original hosts the game still uses
+  apply    <install> --server HOST [--source DIR]      (HOST = name or IPv4, no port)
   restore  <install>
-  fetch    <install> [--yes]              download missing originals (the only network access)
-  export-serve <outdir> --server HOST [--install DIR] [--source DIR]
-                                          bootstrap files for a server in online mode
 developer:
   roundtrip <dir|file>...                 decrypt + re-encrypt every .cgr, must be byte-identical
   scan <file.cgr>...                      list rewritable references and unrewritable hits
@@ -38,10 +35,10 @@ fn main() -> ExitCode {
     let pos = |i: usize| args.get(i).filter(|a| !a.starts_with("--")).map(PathBuf::from);
     let r: Result<(), String> = match cmd {
         "--version" | "-V" | "version" => {
-            println!("tef-modder-cli {}", env!("CARGO_PKG_VERSION"));
+            println!("deermuda-client-patcher-cli {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        "detect" => match tefmod::install::detect() {
+        "detect" => match deermuda_patcher::install::detect() {
             Some((p, how)) => {
                 println!("{} ({how})", p.display());
                 Ok(())
@@ -57,25 +54,25 @@ fn main() -> ExitCode {
             for w in &s.warnings {
                 println!("warning: {w}");
             }
-            println!("References to original hosts: {}", patcher::verify(&inst).len());
+            println!("Original hosts the game still uses: {}", patcher::verify(&inst).len());
         }),
         "verify" => pos(1).ok_or(USAGE.to_string()).and_then(|inst| {
             let hits = patcher::verify(&inst);
             for (f, h) in &hits {
                 println!("{f} @{:#x} {} [{}]", h.offset, h.host, h.context);
             }
-            println!("References to original hosts: {}", hits.len());
+            println!("Original hosts the game still uses: {}", hits.len());
             if hits.is_empty() { Ok(()) } else { Err(format!("{} reference(s) remain", hits.len())) }
         }),
         "apply" => (|| {
             let inst = pos(1).ok_or(USAGE)?;
             let server = Server::parse_for_client(&arg_value(&args, "--server").ok_or("--server is required")?)?;
-            let mut cfg = Config::new(server, !args.iter().any(|a| a == "--online"));
+            let mut cfg = Config::new(server);
             if let Some(b) = arg_value(&args, "--local-base") {
                 cfg.local_base = b;
             }
             let src = arg_value(&args, "--source").map(PathBuf::from);
-            let originals = sources::gather(&inst, src.as_deref(), None, &mut print);
+            let originals = sources::gather(&inst, src.as_deref(), &mut print);
             for (k, v) in &originals.files {
                 println!("original {k}: {}", v.source);
             }
@@ -89,28 +86,6 @@ fn main() -> ExitCode {
             println!("Status: {}", patcher::status(&inst, TARGETS).summary);
             Ok(())
         }),
-        "fetch" => fetch(&args, pos(1)),
-        "export-serve" => (|| {
-            let out = pos(1).ok_or(USAGE)?;
-            let server = Server::parse_for_client(&arg_value(&args, "--server").ok_or("--server is required")?)?;
-            let cfg = Config::new(server, false);
-            let inst = arg_value(&args, "--install").map(PathBuf::from).or_else(|| tefmod::install::detect().map(|d| d.0)).unwrap_or_default();
-            let src = arg_value(&args, "--source").map(PathBuf::from);
-            let originals = sources::gather(&inst, src.as_deref(), None, &mut print);
-            if !originals.complete() {
-                return Err(format!("missing originals: {}", originals.missing().join(", ")));
-            }
-            for (rel, ob) in &originals.files {
-                let data = patch::patch_local_copy(rel, &ob.data, &cfg)?;
-                let p = util::join_rel(&out, &format!("TheEndlessForest/{rel}"));
-                util::write_verified(&p, &data).map_err(|e| e.to_string())?;
-                println!("wrote {} (from {})", p.display(), ob.source);
-            }
-            let p = util::join_rel(&out, "TheEndlessForest/patches/server_ip.txt");
-            util::write_verified(&p, cfg.server.host.as_bytes()).map_err(|e| e.to_string())?;
-            println!("wrote {}", p.display());
-            Ok(())
-        })(),
         "roundtrip" => roundtrip(&args[1..]),
         "scan" => {
             for f in &args[1..] {
@@ -142,43 +117,13 @@ fn main() -> ExitCode {
     }
 }
 
-#[cfg(feature = "fetch")]
-fn fetch(args: &[String], inst: Option<PathBuf>) -> Result<(), String> {
-    let inst = inst.ok_or(USAGE)?;
-    let have = sources::gather(&inst, None, None, &mut |_| {});
-    let missing = have.missing();
-    if missing.is_empty() {
-        println!("all originals are already available locally; nothing to fetch");
-        return Ok(());
-    }
-    println!("This will download, once each:");
-    for u in tefmod::fetch::urls(&missing) {
-        println!("  {u}");
-    }
-    if !args.iter().any(|a| a == "--yes") {
-        return Err("add --yes to confirm".into());
-    }
-    let got = tefmod::fetch::fetch(&missing, &mut print);
-    for (rel, ob) in &got.files {
-        let p = util::join_rel(&inst, &format!("{}/{rel}", sources::PRISTINE_DIR));
-        util::write_new(&p, &ob.data).map_err(|e| e.to_string())?;
-        println!("stored {}", p.display());
-    }
-    Ok(())
-}
-
-#[cfg(not(feature = "fetch"))]
-fn fetch(_: &[String], _: Option<PathBuf>) -> Result<(), String> {
-    Err("built without the fetch feature".into())
-}
-
 fn cgr_files(p: &Path, out: &mut Vec<PathBuf>) {
     if p.is_dir() {
         if let Ok(rd) = std::fs::read_dir(p) {
             let mut v: Vec<_> = rd.flatten().map(|e| e.path()).collect();
             v.sort();
             for q in v {
-                if q.file_name().map_or(false, |n| n == "tefmod") {
+                if q.file_name().map_or(false, |n| n == "deermuda" || n == "tefmod") {
                     continue;
                 }
                 cgr_files(&q, out);
@@ -230,7 +175,7 @@ fn rust_bytes(b: &[u8]) -> String {
 fn gen_table(inst: &Path) -> Result<(), String> {
     let mut files = Vec::new();
     cgr_files(inst, &mut files);
-    let mut out = String::from("// Generated by `tef-modder-cli gen-table` from an untouched The Endless Forest 3.41 install. Do not edit.\n// Every original-host reference in every installed graph is listed here (the generator fails otherwise).\npub const TARGETS: &[Target] = &[\n");
+    let mut out = String::from("// Generated by `deermuda-client-patcher-cli gen-table` from an untouched The Endless Forest 3.41 install. Do not edit.\n// Every original-host reference in every installed graph is listed here (the generator fails otherwise).\npub const TARGETS: &[Target] = &[\n");
     let mut problems = 0;
     for f in &files {
         let d = std::fs::read(f).map_err(|e| e.to_string())?;

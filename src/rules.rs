@@ -1,10 +1,13 @@
 //! What gets rewritten into what.
 //!
 //! Every reference to an original host in a graph is one of four kinds:
-//! - [`Kind::Static`]: URL of a static bootstrap file -> local copy (offline) or the same path on the custom host;
+//! - [`Kind::Static`]: URL of a static startup file -> the local copy inside the game folder;
 //! - [`Kind::Dynamic`]: login / spell-saving PHP endpoints -> same path and query on the custom host;
-//! - [`Kind::DpHost`]: a bare DirectPlay host (`thalia.ion.lu`, ...) -> the custom host (no port);
-//! - [`Kind::Text`]: host names inside display text, comments or buffers -> substring replacement.
+//! - [`Kind::DpHost`]: a bare DirectPlay host -> the custom host (no port);
+//! - [`Kind::Text`]: host names inside text. Only data buffers the game uses (`BUDA`, the festival ticket) are
+//!   rewritten. Text the player reads (menus, credits, news) and comments are left exactly as the game ships them;
+//!   the one exception is [`LABEL_PREFIX`], a line added to the Network page saying the game is patched for
+//!   Deermuda and which server it uses.
 
 /// Everything that counts as "an original host" for the Verify scan (matched ASCII case-insensitively).
 /// `tale-of-tales.com` also covers `www.tale-of-tales.com`.
@@ -21,15 +24,37 @@ pub const ORIGINAL_HOSTS: &[&str] = &[
 /// Bare DirectPlay server addresses found in the graphs (and the original server_ip.txt).
 pub const DP_HOSTS: &[&str] = &["thalia.ion.lu", "tales2.demo.ibbt.be", "80.90.47.170", "193.191.148.78", "88.214.57.136"];
 
-/// Where local copies live, relative to the install dir. Relative paths in Group Loaders resolve from the
-/// install root (the shipped graphs use e.g. `data/Characters/Butterfly.cgr` from any folder).
-pub const LOCAL_DIR: &str = "tefmod/local/TheEndlessForest";
-pub const BACKUP_DIR: &str = "tefmod/original";
+/// The patcher's own folder inside the install: local copies, backups and the manifest.
+pub const DATA_DIR: &str = "deermuda";
+/// Where local copies live, relative to the install dir.
+pub const LOCAL_DIR: &str = "deermuda/local/TheEndlessForest";
+pub const BACKUP_DIR: &str = "deermuda/original";
+/// The same folder as written by tef-modder 0.2 and older. Its backups are still used, its local copies are still
+/// recognised, and Apply / Restore move what is needed into [`DATA_DIR`] and then remove it.
+pub const LEGACY_DIR: &str = "tefmod";
+pub const LEGACY_LOCAL_DIR: &str = "tefmod/local/TheEndlessForest";
+pub const LEGACY_BACKUP_DIR: &str = "tefmod/original";
 
-/// The static bootstrap files. (path under /TheEndlessForest/, canonical local file).
-/// `WebBasedObjects3.3.cgr` is only the default of a text channel that WebInterface3.4.cgr overwrites with the 3.4
-/// URL at run time (WebBasedObjects.cgr: "URL txt" <- Set Text <- WebInterface "URL txt"); the chain the client
-/// really loads is 3.4, so offline both point at the local 3.4 copy.
+/// The one line the patch adds to what the player sees: appended to the Network page's info text (each language),
+/// followed by the server's host. The game's own text before it is kept exactly.
+pub const LABEL_PREFIX: &str = "\r\n\r\nDeermuda patch active - server: ";
+
+/// The label line for `cfg`.
+pub fn label(cfg: &Config) -> Vec<u8> {
+    format!("{LABEL_PREFIX}{}", cfg.server.host).into_bytes()
+}
+
+/// `v` without a label appended by [`label`] (any host), or `v` itself.
+pub fn strip_label(v: &[u8]) -> &[u8] {
+    match find_ci(v, LABEL_PREFIX.as_bytes()) {
+        Some(i) => &v[..i],
+        None => v,
+    }
+}
+
+/// The static startup files. (path under /TheEndlessForest/, canonical local file).
+/// `WebBasedObjects3.3.cgr` is only a default that the client replaces with the 3.4 URL at run time; the file it
+/// really loads is 3.4, so both point at the local 3.4 copy.
 pub const STATIC_FILES: &[(&str, &str)] = &[
     ("patches/WebInterface3.4.cgr", "patches/WebInterface3.4.cgr"),
     ("patches/WebBasedObjects3.4.cgr", "patches/WebBasedObjects3.4.cgr"),
@@ -105,7 +130,7 @@ impl Server {
             }
         }
         if ORIGINAL_HOSTS.iter().any(|h| host == *h || host.ends_with(&format!(".{h}"))) {
-            return Err(format!("'{host}' is one of the original Tale of Tales hosts"));
+            return Err(format!("'{host}' is one of the game's original hosts, not a Deermuda server"));
         }
         Ok(Server { host, port: port.filter(|&p| p != 80) })
     }
@@ -113,7 +138,7 @@ impl Server {
     /// What the user may type for a real client: like [`Server::parse`], but an HTTP port other than 80 is
     /// refused. The game stores every download in a cache folder named after the host, and Windows does not allow
     /// `:` in folder names, so with `host:port` the login fails ("Something went wrong. Please try again.") -
-    /// observed with tef-emulator. (`parse` still reads such addresses back from files patched earlier.)
+    /// observed with Deermuda. (`parse` still reads such addresses back from files patched earlier.)
     pub fn parse_for_client(input: &str) -> Result<Server, String> {
         let s = Server::parse(input)?;
         if let Some(p) = s.port {
@@ -134,26 +159,30 @@ impl Server {
     }
 }
 
-/// How a patch is configured.
+/// How a patch is configured. Static startup files always come from local copies inside the game folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub server: Server,
-    /// Use local copies for static files (the default).
-    pub offline: bool,
     /// How graphs refer to the local copies folder: [`LOCAL_DIR`] (relative) or an absolute path.
     pub local_base: String,
 }
 
 impl Config {
-    pub fn new(server: Server, offline: bool) -> Config {
-        Config { server, offline, local_base: LOCAL_DIR.to_string() }
+    pub fn new(server: Server) -> Config {
+        Config { server, local_base: LOCAL_DIR.to_string() }
     }
 }
 
-/// True when `value` is a reference to the local copy `local_rel` (relative or absolute form).
+/// True when `value` is a reference to the local copy `local_rel` (relative or absolute form; the current folder
+/// or the one tef-modder 0.2 and older used).
 pub fn is_local_ref(value: &str, local_rel: &str) -> bool {
     let v = value.replace('\\', "/").to_ascii_lowercase();
-    v.ends_with(&format!("tefmod/local/theendlessforest/{}", local_rel.to_ascii_lowercase()))
+    [LOCAL_DIR, LEGACY_LOCAL_DIR].iter().any(|d| v.ends_with(&format!("{}/{}", d.to_ascii_lowercase(), local_rel.to_ascii_lowercase())))
+}
+
+/// Text the player reads or a comment (left as the game ships it), as opposed to a data buffer the game uses.
+pub fn is_display(tag: &[u8; 4], kind: &Kind) -> bool {
+    matches!(kind, Kind::Text { .. }) && tag != b"BUDA"
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -269,13 +298,9 @@ pub fn classify(s: &[u8]) -> Kind {
 pub fn rewrite(kind: &Kind, orig: &[u8], cfg: &Config) -> Vec<u8> {
     let auth = cfg.server.http_authority();
     match kind {
-        Kind::Static { online_rel, local_rel } => {
-            if cfg.offline {
-                let sep = if cfg.local_base.contains('\\') { "\\" } else { "/" };
-                format!("{}{sep}{}", cfg.local_base, local_rel.replace('/', sep)).into_bytes()
-            } else {
-                format!("http://{auth}/TheEndlessForest/{online_rel}").into_bytes()
-            }
+        Kind::Static { local_rel, .. } => {
+            let sep = if cfg.local_base.contains('\\') { "\\" } else { "/" };
+            format!("{}{sep}{}", cfg.local_base, local_rel.replace('/', sep)).into_bytes()
         }
         Kind::Dynamic { prefix_len } => {
             let mut v = format!("http://{auth}").into_bytes();
@@ -322,8 +347,8 @@ pub fn unrewrite_text(subs: &[(usize, Vec<u8>)], patched: &[u8], cfg: &Config) -
 mod tests {
     use super::*;
 
-    fn cfg(s: &str, offline: bool) -> Config {
-        Config::new(Server::parse(s).unwrap(), offline)
+    fn cfg(s: &str) -> Config {
+        Config::new(Server::parse(s).unwrap())
     }
 
     #[test]
@@ -357,22 +382,35 @@ mod tests {
 
     #[test]
     fn rewrites() {
-        let on = cfg("example.org:8080", false);
-        let off = cfg("example.org:8080", true);
+        let c = cfg("example.org:8080");
         let k = classify(b"http://Tale-of-Tales.com/TheEndlessForest/News.cgr");
-        assert_eq!(rewrite(&k, b"", &off), b"tefmod/local/TheEndlessForest/News.cgr");
-        assert_eq!(rewrite(&k, b"", &on), b"http://example.org:8080/TheEndlessForest/News.cgr");
+        assert_eq!(rewrite(&k, b"", &c), b"deermuda/local/TheEndlessForest/News.cgr");
         let o = b"http://tale-of-tales.com/TheEndlessForest/register/logingetdataDEV.php?name=";
-        assert_eq!(rewrite(&classify(o), o, &off), b"http://example.org:8080/TheEndlessForest/register/logingetdataDEV.php?name=");
-        assert_eq!(rewrite(&Kind::DpHost, b"thalia.ion.lu", &on), b"example.org");
+        assert_eq!(rewrite(&classify(o), o, &c), b"http://example.org:8080/TheEndlessForest/register/logingetdataDEV.php?name=");
+        assert_eq!(rewrite(&Kind::DpHost, b"thalia.ion.lu", &c), b"example.org");
         let t = b"1234\nthalia.ion.lu\nfest\nhttp://Tale-of-Tales.com/x";
         let k = classify(t);
-        let p = rewrite(&k, t, &on);
+        let p = rewrite(&k, t, &c);
         assert_eq!(p, b"1234\nexample.org\nfest\nhttp://example.org:8080/x");
         assert!(!contains_original_host(&p));
-        if let Kind::Text { subs } = k {
-            assert_eq!(unrewrite_text(&subs, &p, &on).unwrap(), t);
-            assert!(unrewrite_text(&subs, &p, &cfg("other.org", false)).is_none());
+        if let Kind::Text { subs } = &k {
+            assert_eq!(unrewrite_text(subs, &p, &c).unwrap(), t);
+            assert!(unrewrite_text(subs, &p, &cfg("other.org")).is_none());
         }
+        // Only data buffers are rewritten; text the player reads is not.
+        assert!(is_display(b"STVA", &k) && is_display(b"CHCC", &k) && !is_display(b"BUDA", &k));
+        assert!(!is_display(b"STVA", &Kind::DpHost));
+    }
+
+    #[test]
+    fn label_and_local_refs() {
+        let mut v = b"Some menu text\r\n".to_vec();
+        v.extend(label(&cfg("forest.example.org")));
+        assert_eq!(&v[16..], b"\r\n\r\nDeermuda patch active - server: forest.example.org");
+        assert_eq!(strip_label(&v), b"Some menu text\r\n");
+        assert_eq!(strip_label(b"no label"), b"no label");
+        assert!(is_local_ref(r"C:\Games\TEF\deermuda\local\TheEndlessForest\News.cgr", "News.cgr"));
+        assert!(is_local_ref(r"C:\Games\TEF\tefmod\local\TheEndlessForest\News.cgr", "News.cgr"));
+        assert!(!is_local_ref(r"C:\Games\TEF\other\TheEndlessForest\News.cgr", "News.cgr"));
     }
 }

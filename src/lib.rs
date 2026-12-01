@@ -1,12 +1,12 @@
-//! tef-modder core: makes an installed *The Endless Forest 3* (3.41) client talk to a server of your choice and
-//! never contact Tale of Tales again. All patching logic lives here; the GUI and CLI are thin front ends.
+//! Deermuda-Client-Patcher core: points an installed *The Endless Forest 3* (3.41) client at a Deermuda server of
+//! your choice, using local copies of its startup files, and puts every file back byte for byte on Restore. All
+//! patching logic lives here; the GUI and CLI are thin front ends.
 //!
-//! Copyright (C) 2026 tef-modder contributors. GPL-3.0-only. Contains code ported from tef-emulator (GPL-3.0).
+//! Copyright (C) 2026 Deermuda-Client-Patcher contributors. GPL-3.0-only. Contains code ported from Deermuda
+//! (GPL-3.0).
 
 pub mod cgr;
 pub mod edit;
-#[cfg(feature = "fetch")]
-pub mod fetch;
 pub mod install;
 pub mod patch;
 pub mod patcher;

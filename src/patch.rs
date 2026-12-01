@@ -27,6 +27,15 @@ pub struct FoundSite {
     /// Original text (without the trailing NUL for whole values / fields).
     pub orig: Vec<u8>,
     pub has_nul: bool,
+    /// Gets the Deermuda line appended ([`crate::table::LABEL_SITES`]).
+    pub label: bool,
+}
+
+impl FoundSite {
+    /// Text the player reads (or a comment): left unchanged unless it is a label site.
+    pub fn is_display(&self) -> bool {
+        rules::is_display(&self.tag, &self.kind)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,7 +123,7 @@ pub fn find_sites(body: &[u8]) -> (Vec<FoundSite>, Vec<Hit>) {
                 let st = cstr(f);
                 if rules::contains_original_host(st) && f[st.len()..].iter().all(|&b| b == 0) {
                     let kind = rules::classify(st);
-                    sites.push(FoundSite { tag: c.tag, ordinal: ord, chunk_off: c.off, field: Some(CHES_FILE_FIELD), kind, orig: st.to_vec(), has_nul: true });
+                    sites.push(FoundSite { tag: c.tag, ordinal: ord, chunk_off: c.off, field: Some(CHES_FILE_FIELD), kind, orig: st.to_vec(), has_nul: true, label: false });
                     covered.push((s + CHES_FILE_FIELD, s + CHES_FILE_FIELD + st.len()));
                 }
             }
@@ -129,22 +138,44 @@ pub fn find_sites(body: &[u8]) -> (Vec<FoundSite>, Vec<Hit>) {
             continue; // not a plain string
         }
         let kind = rules::classify(st);
-        sites.push(FoundSite { tag: c.tag, ordinal: ord, chunk_off: c.off, field: None, kind, orig: st.to_vec(), has_nul });
+        sites.push(FoundSite { tag: c.tag, ordinal: ord, chunk_off: c.off, field: None, kind, orig: st.to_vec(), has_nul, label: false });
         covered.push((s, e));
     }
     let unpatchable = scan_hosts(body).into_iter().filter(|h| !covered.iter().any(|&(a, b)| a <= h.offset && h.offset < b)).collect();
     (sites, unpatchable)
 }
 
-fn new_text(site: &FoundSite, cfg: &Config) -> Vec<u8> {
-    rules::rewrite(&site.kind, &site.orig, cfg)
+/// Original-host occurrences that the game uses: every occurrence except those inside text the player reads or a
+/// comment, which are left as the game ships them.
+pub fn functional_hits(body: &[u8]) -> Vec<Hit> {
+    let (sites, _) = find_sites(body);
+    let cs = chunks(body);
+    let display: Vec<(usize, usize)> = sites
+        .iter()
+        .filter(|s| s.is_display())
+        .filter_map(|s| cs.iter().find(|c| c.off == s.chunk_off).and_then(|c| c.val))
+        .collect();
+    scan_hosts(body).into_iter().filter(|h| !display.iter().any(|&(a, b)| a <= h.offset && h.offset < b)).collect()
 }
 
-/// Build the edits for `sites` (all located in the original body).
-fn edits_for(body: &[u8], sites: &[FoundSite], values: impl Fn(&FoundSite) -> Vec<u8>) -> Result<Vec<Edit>, String> {
+/// The new text of a site, or None to leave it unchanged.
+fn new_text(site: &FoundSite, cfg: &Config) -> Option<Vec<u8>> {
+    if site.label {
+        let mut v = site.orig.clone();
+        v.extend(rules::label(cfg));
+        Some(v)
+    } else if site.is_display() {
+        None
+    } else {
+        Some(rules::rewrite(&site.kind, &site.orig, cfg))
+    }
+}
+
+/// Build the edits for `sites` (all located in the original body). `values` gives None for "leave as it is".
+fn edits_for(body: &[u8], sites: &[FoundSite], values: impl Fn(&FoundSite) -> Option<Vec<u8>>) -> Result<Vec<Edit>, String> {
     let mut edits = Vec::new();
     for site in sites {
-        let mut v = values(site);
+        let Some(mut v) = values(site) else { continue };
         match site.field {
             Some(fo) => {
                 if v.len() + 1 > CHES_FILE_WIDTH {
@@ -199,7 +230,7 @@ pub fn locate(body: &[u8], sites: &[Site], expect_original: bool) -> Result<Vec<
             (Kind::Text { subs }, Vec::new(), v.last() == Some(&0))
         };
         let field = if site.field == 0 { None } else { Some(site.field as usize) };
-        let mut fs = FoundSite { tag: site.tag, ordinal: site.ordinal, chunk_off: c.off, field, kind, orig, has_nul };
+        let mut fs = FoundSite { tag: site.tag, ordinal: site.ordinal, chunk_off: c.off, field, kind, orig, has_nul, label: false };
         if let Kind::Text { .. } = fs.kind {
             if expect_original {
                 fs.orig = if fs.has_nul { v[..v.len() - 1].to_vec() } else { v.to_vec() };
@@ -245,8 +276,9 @@ pub fn current_text(body: &[u8], site: &FoundSite) -> Vec<u8> {
     }
 }
 
-/// Turn a patched body back into the original: every table site gets its original text back. Text sites need the
-/// config that produced them.
+/// Turn a patched body back into the original: every table site gets its original text back. Rewritten text sites
+/// (data buffers, and the display text tef-modder 0.2 and older rewrote) need the config that produced them; text
+/// left unchanged only loses the Deermuda line, if it has one.
 pub fn unpatch_body(body: &[u8], sites: &[Site], cfg: &Config) -> Result<Vec<u8>, String> {
     let found = locate(body, sites, false)?;
     let cs = chunks(body);
@@ -255,7 +287,13 @@ pub fn unpatch_body(body: &[u8], sites: &[Site], cfg: &Config) -> Result<Vec<u8>
         let orig = match &fs.kind {
             Kind::Text { subs } => {
                 let cur = current_text(body, fs);
-                rules::unrewrite_text(subs, &cur, cfg).ok_or("text does not match the configured host")?
+                let cur = rules::strip_label(&cur);
+                let untouched = subs.iter().all(|(at, sub)| cur.get(*at..at + sub.len()) == Some(&sub[..]));
+                if untouched {
+                    cur.to_vec()
+                } else {
+                    rules::unrewrite_text(subs, cur, cfg).ok_or("text does not match the configured host")?
+                }
             }
             // The patch kept path + query; put the original `http://host` prefix back in front of them.
             Kind::Dynamic { prefix_len } => {
@@ -272,7 +310,7 @@ pub fn unpatch_body(body: &[u8], sites: &[Site], cfg: &Config) -> Result<Vec<u8>
     }
     let mut edits = edits_for(body, &found, |s| {
         let i = found.iter().position(|f| f.chunk_off == s.chunk_off && f.field == s.field).unwrap_or(0);
-        originals[i].clone()
+        Some(originals[i].clone())
     })?;
     // has_nul for whole values: keep whatever the patched value had.
     for (e, fs) in edits.iter_mut().zip(&found) {
@@ -353,7 +391,7 @@ pub fn patch_local_copy(name: &str, data: &[u8], cfg: &Config) -> Result<Vec<u8>
         f.body = patch_body(&f.body, &sites, cfg)?;
         let out = f.to_bytes();
         let check = CgrFile::parse(&out).map_err(|e| e.to_string())?;
-        if !scan_hosts(&check.body).is_empty() || !scan_hosts(&check.trailer).is_empty() {
+        if !functional_hits(&check.body).is_empty() || !scan_hosts(&check.trailer).is_empty() {
             return Err(format!("{name}: original hosts remain after patching"));
         }
         Ok(out)
@@ -367,16 +405,19 @@ pub fn patch_local_copy(name: &str, data: &[u8], cfg: &Config) -> Result<Vec<u8>
     }
 }
 
-/// Patch an installed target (original bytes in, patched bytes out) and prove it: no hosts remain, structure is
-/// intact, and unpatching gives back the exact original.
+/// Patch an installed target (original bytes in, patched bytes out) and prove it: no host the game uses remains,
+/// structure is intact, and unpatching gives back the exact original.
 pub fn patch_target(target: &Target, original: &[u8], cfg: &Config) -> Result<Vec<u8>, String> {
     let mut f = CgrFile::parse(original).map_err(|e| e.to_string())?;
-    let sites = locate(&f.body, target.sites, true)?;
+    let mut sites = locate(&f.body, target.sites, true)?;
+    for s in &mut sites {
+        s.label = crate::table::is_label_site(target.rel, &s.tag, s.ordinal);
+    }
     let orig_body = f.body.clone();
     f.body = patch_body(&f.body, &sites, cfg)?;
     let out = f.to_bytes();
     let g = CgrFile::parse(&out).map_err(|e| e.to_string())?;
-    if let Some(h) = scan_hosts(&g.body).first().or(scan_hosts(&g.trailer).first()) {
+    if let Some(h) = functional_hits(&g.body).first().or(scan_hosts(&g.trailer).first()) {
         return Err(format!("reference to {} remains at {:#x}: {}", h.host, h.offset, h.context));
     }
     let back = unpatch_body(&g.body, target.sites, cfg)?;

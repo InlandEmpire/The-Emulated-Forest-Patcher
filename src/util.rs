@@ -29,7 +29,7 @@ pub fn write_verified(path: &Path, data: &[u8]) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let previous = std::fs::read(path).ok();
     let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
-    let tmp = dir.join(format!(".{name}.tefmod-tmp"));
+    let tmp = dir.join(format!(".{name}.deermuda-tmp"));
     {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(data)?;

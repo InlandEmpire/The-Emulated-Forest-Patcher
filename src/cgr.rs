@@ -1,13 +1,13 @@
-//! Quest3D `.cgr` container (The Endless Forest 3).
+//! Quest3D `.cgr` container, as used by The Endless Forest 3: read from and written back to the player's own
+//! installed copy only.
 //!
 //! Scrambled file: `__3_NEWP`, header chunks `tag u32-len value` (`NFCT`, `NPDS` = body length, `NPMS`, `NPNE`,
-//! `NPE3`), then `NPDS` bytes of body, then an optional plaintext trailer (`__METADATA__\0<guid>\0<16 bytes>` on
-//! 11 of the installed graphs; it is not a checksum: the 16 bytes are a random v4 GUID). With `NPE3` = 1 the body
-//! is run through a byte permutation built by Fisher-Yates with MSVC `rand()` after `srand(body length)`
-//! (HighPoly.dll 0x1000B956), so a patch that changes the length needs a fresh permutation and a new `NPDS`.
-//! Plain files (the downloaded patches) are the bare chunk stream starting `QVRS`.
+//! `NPE3`), then `NPDS` bytes of body, then an optional plaintext trailer (kept verbatim). With `NPE3` = 1 each body
+//! byte is substituted through a 256-entry table built by a Fisher-Yates shuffle driven by the MSVC CRT `rand()`
+//! seeded with the body length, so a patch that changes the length needs a fresh table and a new `NPDS`.
+//! Plain files (the startup files) are the bare chunk stream starting `QVRS`.
 //!
-//! The decryption/permutation code is ported from tef-emulator's `tef-cgr` crate (GPL-3.0).
+//! The substitution code is ported from Deermuda's `deermuda-cgr` crate (GPL-3.0).
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CgrError {
@@ -204,7 +204,7 @@ impl Chunk {
     }
 }
 
-/// Walk the chunk stream (same rule as tef-cgr): a tag whose length fits and lands on another tag (or the end) is
+/// Walk the chunk stream (same rule as deermuda-cgr): a tag whose length fits and lands on another tag (or the end) is
 /// a length chunk, otherwise a bare marker. Bytes that are not a tag are skipped. Never panics.
 pub fn chunks(body: &[u8]) -> Vec<Chunk> {
     let mut out = Vec::new();
@@ -246,7 +246,7 @@ mod tests {
 
     #[test]
     fn known_plaintext() {
-        // 443-byte body of engine/network/Common/Session ID.cgr: 0x00 encrypts to 0xD2, "S" to 0x1F, "e" to 0x2B.
+        // a known 443-byte file: 0x00 is stored as 0xD2, "S" as 0x1F, "e" as 0x2B.
         let t = permutation(443);
         assert_eq!((t[0x00], t[b'S' as usize], t[b'e' as usize], t[b's' as usize]), (0xD2, 0x1F, 0x2B, 0x8E));
     }

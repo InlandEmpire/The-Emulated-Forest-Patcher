@@ -1,8 +1,23 @@
 # Changelog
 
 Versions follow [semantic versioning](https://semver.org/) (0.x: minor = behaviour or format change, patch = fix).
-The version is set in `Cargo.toml` only; the window title, `tef-modder-cli --version`, the exe manifest and the
-fetch User-Agent all take it from there.
+The version is set in `Cargo.toml` only; the window title, `deermuda-client-patcher-cli --version` and the exe
+manifest take it from there.
+
+## 0.3.0 - 2026-12-01
+Now **Deermuda-Client-Patcher** (was tef-modder): `deermuda-client-patcher.exe` and
+`deermuda-client-patcher-cli.exe`; its folder in the game is `deermuda\`, settings in
+`%APPDATA%\Deermuda-Client-Patcher`.
+- Text the player reads (menus, credits, the news) is no longer changed. The only addition is one line on the
+  Network page in the game's menu: `Deermuda patch active - server: <host>`.
+- Local copies are always used: the "Use local copies" switch and the "bootstrap from your server" mode are gone,
+  and so is `export-serve`.
+- No network code: "Fetch from web" is gone. On a fresh install, start the game once online so it caches its
+  startup files, or pick a source folder.
+- Verify counts only the original hosts the game uses (text the player reads is left alone and not counted).
+- Installs patched by tef-modder 0.2 and older are recognised: Apply updates them (moving the old backups from
+  `tefmod\` and removing that folder, and putting the changed texts back); Restore works on them directly.
+- The zero-contact test script was removed.
 
 ## 0.2.0 - 2026-11-30
 Fixes for "the server address changed but Connect does nothing" on other PCs.

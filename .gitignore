@@ -13,19 +13,18 @@
 *.mp3
 *.ogg
 **/tefmod/
+**/deermuda/
 serve/
 captures/
 # Anything copied out of an install for experiments
 /game/
 /scratch/
 
-# ---- Test / capture output (may contain machine names, IPs, hosts-file copies) ----
-/zero-contact/
+# ---- Test / capture output (may contain machine names, IPs) ----
 *.etl
 *.pcap
 *.pcapng
 *.log
-hosts-backup-*
 
 # ---- Local working notes (contain local paths) ----
 PROMPT.md

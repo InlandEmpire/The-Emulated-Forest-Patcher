@@ -3,13 +3,15 @@
 
 use crate::cgr::CgrFile;
 use crate::patch::{self, Hit};
-use crate::rules::{Config, Server, BACKUP_DIR, LOCAL_DIR, ORIGINALS};
+use crate::rules::{Config, Server, BACKUP_DIR, DATA_DIR, LEGACY_BACKUP_DIR, LEGACY_DIR, LEGACY_LOCAL_DIR, LOCAL_DIR, ORIGINALS};
 use crate::sources::{Originals, PRISTINE_DIR};
 use crate::table::Target;
 use crate::util::{join_rel, sha256_hex, write_new, write_verified};
 use std::path::{Path, PathBuf};
 
-pub const MANIFEST: &str = "tefmod/manifest.txt";
+pub const MANIFEST: &str = "deermuda/manifest.txt";
+/// The manifest tef-modder 0.2 and older wrote (read for the server it recorded).
+const LEGACY_MANIFEST: &str = "tefmod/manifest.txt";
 
 #[derive(Debug)]
 pub enum Error {
@@ -28,7 +30,11 @@ impl std::fmt::Display for Error {
             Error::NotInstall(s) => write!(f, "{s}"),
             Error::GameRunning(p) => write!(f, "close the game first ({} is running)", p.join(", ")),
             Error::AccessDenied(p) => write!(f, "access denied: {}", p.display()),
-            Error::MissingOriginals(m) => write!(f, "cannot use local copies: no original of {} (use a source folder or Fetch)", m.join(", ")),
+            Error::MissingOriginals(m) => write!(
+                f,
+                "the game's original startup files are not on this PC (missing {}): start the game once with an internet connection so it downloads them, or pick a source folder",
+                m.join(", ")
+            ),
             Error::UnknownVersion { rel, sha256 } => write!(f, "{rel} is not the file this tool knows (sha256 {sha256}); refusing to patch it"),
             Error::Io(p, e) => write!(f, "{}: {e}", p.display()),
             Error::Check(s) => write!(f, "{s}"),
@@ -61,13 +67,24 @@ pub fn preflight(install: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-/// Hosts recorded in the manifest and in the patched files themselves: the candidates for reverse patching.
+/// Does the patch change this target at all? Targets whose only references are in text the player reads (the
+/// credits, the "new version" note) are left exactly as the game ships them.
+pub fn changes(t: &Target) -> bool {
+    t.sites.iter().any(|s| {
+        let display = !s.text.is_empty() && &s.tag != b"BUDA";
+        !display || crate::table::is_label_site(t.rel, &s.tag, s.ordinal)
+    })
+}
+
+/// Hosts recorded in the manifests and in the patched files themselves: the candidates for reverse patching.
 fn candidate_configs(install: &Path, targets: &[Target]) -> Vec<Config> {
     let mut auths: Vec<String> = Vec::new();
-    if let Ok(m) = std::fs::read_to_string(join_rel(install, MANIFEST)) {
-        for l in m.lines() {
-            if let Some(a) = l.strip_prefix("server\t") {
-                auths.push(a.trim().to_string());
+    for mf in [MANIFEST, LEGACY_MANIFEST] {
+        if let Ok(m) = std::fs::read_to_string(join_rel(install, mf)) {
+            for l in m.lines() {
+                if let Some(a) = l.strip_prefix("server\t") {
+                    auths.push(a.trim().to_string());
+                }
             }
         }
     }
@@ -83,14 +100,14 @@ fn candidate_configs(install: &Path, targets: &[Target]) -> Vec<Config> {
     let mut out: Vec<Config> = Vec::new();
     for a in auths {
         if let Ok(server) = Server::parse(&a) {
-            let c = Config::new(server, true);
+            let c = Config::new(server);
             if !out.contains(&c) {
                 out.push(c);
             }
         }
     }
-    // Files without text sites unpatch with any config.
-    out.push(Config::new(Server { host: "unknown.invalid".into(), port: None }, true));
+    // Files without rewritten text sites unpatch with any config.
+    out.push(Config::new(Server { host: "unknown.invalid".into(), port: None }));
     out
 }
 
@@ -118,10 +135,11 @@ fn original_of(install: &Path, t: &Target, current: Option<&[u8]>, cands: &[Conf
             return Ok((cur.to_vec(), OrigFrom::Current));
         }
     }
-    let bp = join_rel(install, &format!("{BACKUP_DIR}/{}", t.rel));
-    if let Ok(b) = std::fs::read(&bp) {
-        if sha256_hex(&b) == t.sha256 {
-            return Ok((b, OrigFrom::Backup));
+    for dir in [BACKUP_DIR, LEGACY_BACKUP_DIR] {
+        if let Ok(b) = std::fs::read(join_rel(install, &format!("{dir}/{}", t.rel))) {
+            if sha256_hex(&b) == t.sha256 {
+                return Ok((b, OrigFrom::Backup));
+            }
         }
     }
     if let Some(cur) = current {
@@ -167,9 +185,8 @@ fn rel_display(install: &Path, p: &Path) -> String {
     p.strip_prefix(install).map(|r| r.display().to_string()).unwrap_or_else(|_| p.display().to_string())
 }
 
-/// The absolute path graphs use for the local copies. Phase 0 result: the Group Loader did NOT find the
-/// relative `tefmod/local/...` (no local file read, client never started networking), while the absolute form
-/// works (local bootstrap loaded, DirectPlay connected, login OK). Backslashes, no `\\?\` prefix.
+/// The absolute path graphs use for the local copies: the game's file loader does not find a relative one.
+/// Backslashes, no `\\?\` prefix.
 pub fn absolute_local_base(install: &Path) -> String {
     let abs = if install.is_absolute() { install.to_path_buf() } else { std::env::current_dir().map(|d| d.join(install)).unwrap_or_else(|_| install.to_path_buf()) };
     let s = abs.to_string_lossy().replace('/', "\\");
@@ -203,12 +220,57 @@ pub fn engine_local_base(install: &Path) -> Result<String, String> {
     Ok(base)
 }
 
-/// Apply: point the install at `cfg.server`; with `cfg.offline`, static files come from local copies.
-/// `cfg.local_base` is replaced by the install's absolute local-copies path unless the caller set another one.
+/// All files under `dir`, with their path relative to `dir` (forward slashes).
+fn files_under(dir: &Path) -> Vec<(PathBuf, String)> {
+    fn walk(root: &Path, d: &Path, out: &mut Vec<(PathBuf, String)>) {
+        if let Ok(rd) = std::fs::read_dir(d) {
+            let mut v: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+            v.sort();
+            for p in v {
+                if p.is_dir() {
+                    walk(root, &p, out);
+                } else if let Ok(r) = p.strip_prefix(root) {
+                    out.push((p.clone(), r.to_string_lossy().replace('\\', "/")));
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out
+}
+
+/// After a successful Apply or Restore: move the backups tef-modder 0.2 and older kept in `tefmod\original` into
+/// `deermuda\original` (where none exists yet) and remove the old folder, whose local copies no graph refers to
+/// any more. If a backup cannot be copied, the old folder is kept.
+fn retire_legacy_folder(install: &Path, lines: &mut Vec<String>) {
+    let legacy = join_rel(install, LEGACY_DIR);
+    if !legacy.is_dir() {
+        return;
+    }
+    for (p, rel) in files_under(&join_rel(install, LEGACY_BACKUP_DIR)) {
+        let dst = join_rel(install, &format!("{BACKUP_DIR}/{rel}"));
+        if dst.exists() {
+            continue;
+        }
+        let copied = std::fs::read(&p).and_then(|d| write_new(&dst, &d));
+        if let Err(e) = copied {
+            lines.push(format!("warning: could not move the backup {} ({e}); keeping {}", rel_display(install, &p), LEGACY_DIR));
+            return;
+        }
+    }
+    match std::fs::remove_dir_all(&legacy) {
+        Ok(()) => lines.push(format!("removed {LEGACY_DIR}\\ (the folder of tef-modder 0.2 and older; its backups are now in {})", BACKUP_DIR.replace('/', "\\"))),
+        Err(e) => lines.push(format!("warning: could not remove {LEGACY_DIR}\\ ({e})")),
+    }
+}
+
+/// Apply: point the install at `cfg.server`, with the static startup files coming from local copies in the game
+/// folder. `cfg.local_base` is replaced by the install's absolute local-copies path unless the caller set another.
 pub fn apply(install: &Path, targets: &[Target], cfg: &Config, originals: &Originals, log: &mut dyn FnMut(String)) -> Result<Report, Error> {
     preflight(install)?;
     let mut cfg = cfg.clone();
-    if cfg.local_base == LOCAL_DIR && cfg.offline {
+    if cfg.local_base == LOCAL_DIR {
         cfg.local_base = engine_local_base(install).map_err(Error::Check)?;
         if cfg.local_base != absolute_local_base(install) {
             log(format!("note: the game folder path has non-ASCII characters; the game files refer to it by its short name {}", cfg.local_base));
@@ -233,24 +295,25 @@ pub fn apply(install: &Path, targets: &[Target], cfg: &Config, originals: &Origi
         let patched = patch::patch_target(t, &original, cfg).map_err(|e| Error::Check(format!("{}: {e}", t.rel)))?;
         plan.push(Planned { path, rel: t.rel, current, original, from, patched });
     }
-    let mut locals: Vec<(String, Vec<u8>, String, String)> = Vec::new(); // rel, patched, source, original sha
-    if cfg.offline {
-        if !originals.complete() {
-            return Err(Error::MissingOriginals(originals.missing()));
-        }
-        for o in ORIGINALS {
-            let ob = &originals.files[o.rel];
-            let p = patch::patch_local_copy(o.rel, &ob.data, cfg).map_err(Error::Check)?;
-            locals.push((o.rel.to_string(), p, ob.source.clone(), ob.sha256.clone()));
-        }
-        // server_ip.txt: how the client learns the DirectPlay host. Same format as the original (no newline).
-        locals.push(("patches/server_ip.txt".into(), cfg.server.host.clone().into_bytes(), "written by tef-modder".into(), String::new()));
+    if !originals.complete() {
+        return Err(Error::MissingOriginals(originals.missing()));
     }
+    let mut locals: Vec<(String, Vec<u8>, String, String)> = Vec::new(); // rel, patched, source, original sha
+    for o in ORIGINALS {
+        let ob = &originals.files[o.rel];
+        let p = patch::patch_local_copy(o.rel, &ob.data, cfg).map_err(Error::Check)?;
+        locals.push((o.rel.to_string(), p, ob.source.clone(), ob.sha256.clone()));
+    }
+    // server_ip.txt: how the client learns the DirectPlay host. Same format as the original (no newline).
+    locals.push(("patches/server_ip.txt".into(), cfg.server.host.clone().into_bytes(), "written by Deermuda-Client-Patcher".into(), String::new()));
     // ---- write ----
     let mut rb = Rollback { done: Vec::new() };
     let result = (|| -> Result<Vec<String>, Error> {
         let mut lines = Vec::new();
         for p in &plan {
+            if p.patched == p.original {
+                continue; // left as the game ships it: no backup needed
+            }
             let bp = join_rel(install, &format!("{BACKUP_DIR}/{}", p.rel));
             match std::fs::read(&bp) {
                 Ok(b) if sha256_hex(&b) != sha256_hex(&p.original) => lines.push(format!("note: existing backup of {} is not the original; leaving it untouched", p.rel)),
@@ -262,19 +325,18 @@ pub fn apply(install: &Path, targets: &[Target], cfg: &Config, originals: &Origi
                 }
             }
         }
-        if cfg.offline {
-            for o in ORIGINALS {
-                let pp = join_rel(install, &format!("{PRISTINE_DIR}/{}", o.rel));
-                if !pp.exists() {
-                    write_new(&pp, &originals.files[o.rel].data).map_err(|e| io_err(&pp, e))?;
-                    rb.done.push((pp.clone(), None));
-                    lines.push(format!("kept    {} (pristine copy, {})", rel_display(install, &pp), originals.files[o.rel].source));
-                }
+        for o in ORIGINALS {
+            let pp = join_rel(install, &format!("{PRISTINE_DIR}/{}", o.rel));
+            if !pp.exists() {
+                write_new(&pp, &originals.files[o.rel].data).map_err(|e| io_err(&pp, e))?;
+                rb.done.push((pp.clone(), None));
+                lines.push(format!("kept    {} (pristine copy, {})", rel_display(install, &pp), originals.files[o.rel].source));
             }
         }
         for p in &plan {
             if p.current == p.patched {
-                lines.push(format!("same    {} (already patched like this; original via {})", p.rel, p.from.describe()));
+                let what = if p.patched == p.original { "left as the game ships it" } else { "already patched like this" };
+                lines.push(format!("same    {} ({what})", p.rel));
                 continue;
             }
             write_verified(&p.path, &p.patched).map_err(|e| io_err(&p.path, e))?;
@@ -285,7 +347,11 @@ pub fn apply(install: &Path, targets: &[Target], cfg: &Config, originals: &Origi
             if !ok {
                 return Err(Error::Check(format!("{}: re-read after writing does not decrypt to the patched content", p.rel)));
             }
-            lines.push(format!("patched {} (original via {})", p.rel, p.from.describe()));
+            if p.patched == p.original {
+                lines.push(format!("restored {} to the original (an older version had changed its text)", p.rel));
+            } else {
+                lines.push(format!("patched {} (original via {})", p.rel, p.from.describe()));
+            }
         }
         // Local copies: the folder only ever holds files this tool wrote.
         let local_root = join_rel(install, LOCAL_DIR);
@@ -302,7 +368,7 @@ pub fn apply(install: &Path, targets: &[Target], cfg: &Config, originals: &Origi
             }
             wanted.push(lp);
         }
-        remove_tree_except(&join_rel(install, "tefmod/local"), &wanted, &mut lines, install)?;
+        remove_tree_except(&join_rel(install, &format!("{DATA_DIR}/local")), &wanted, &mut lines, install)?;
         Ok(lines)
     })();
     let mut lines = match result {
@@ -313,9 +379,10 @@ pub fn apply(install: &Path, targets: &[Target], cfg: &Config, originals: &Origi
             return Err(e);
         }
     };
+    retire_legacy_folder(install, &mut lines);
     // Manifest (best effort; status never depends on it).
-    let mut m = String::from("tef-modder manifest 1\nstate\tpatched\n");
-    m.push_str(&format!("server\t{}\nmode\t{}\n", cfg.server.http_authority(), if cfg.offline { "offline" } else { "online" }));
+    let mut m = String::from("deermuda-client-patcher manifest 1\nstate\tpatched\n");
+    m.push_str(&format!("server\t{}\n", cfg.server.http_authority()));
     for p in &plan {
         m.push_str(&format!("target\t{}\torig={}\tpatched={}\toriginal-from={}\n", p.rel, sha256_hex(&p.original), sha256_hex(&p.patched), p.from.describe()));
     }
@@ -333,11 +400,11 @@ pub fn apply(install: &Path, targets: &[Target], cfg: &Config, originals: &Origi
     for (f, h) in hits.iter().take(50) {
         log(format!("remaining: {f} @{:#x} {} [{}]", h.offset, h.host, h.context));
     }
-    log(format!("References to original hosts: {}", hits.len()));
+    log(format!("Original hosts the game still uses: {}", hits.len()));
     Ok(Report { lines, remaining: hits.len() })
 }
 
-/// Delete files under `root` that are not in `keep` (and then empty folders). Only used on tefmod/local.
+/// Delete files under `root` that are not in `keep` (and then empty folders). Only used on the local-copies folders.
 fn remove_tree_except(root: &Path, keep: &[PathBuf], lines: &mut Vec<String>, install: &Path) -> Result<(), Error> {
     fn walk(d: &Path, out: &mut Vec<PathBuf>) {
         if let Ok(rd) = std::fs::read_dir(d) {
@@ -403,15 +470,20 @@ pub fn restore(install: &Path, targets: &[Target], log: &mut dyn FnMut(String)) 
             Err(e) => failures.push(e.to_string()),
         }
     }
-    let local = join_rel(install, "tefmod/local");
-    if local.exists() {
-        remove_tree_except(&local, &[], &mut lines, install)?;
-        let _ = std::fs::remove_dir_all(&local);
-        lines.push("removed local copies (tefmod\\local)".into());
+    for local in [format!("{DATA_DIR}/local"), format!("{LEGACY_DIR}/local")] {
+        let local = join_rel(install, &local);
+        if local.exists() {
+            remove_tree_except(&local, &[], &mut lines, install)?;
+            let _ = std::fs::remove_dir_all(&local);
+            lines.push(format!("removed local copies ({})", rel_display(install, &local)));
+        }
+    }
+    if failures.is_empty() {
+        retire_legacy_folder(install, &mut lines);
     }
     let mp = join_rel(install, MANIFEST);
-    if mp.exists() {
-        let _ = write_verified(&mp, b"tef-modder manifest 1\nstate\trestored\n");
+    if mp.exists() || join_rel(install, BACKUP_DIR).exists() {
+        let _ = write_verified(&mp, b"deermuda-client-patcher manifest 1\nstate\trestored\n");
     }
     for l in &lines {
         log(l.clone());
@@ -428,6 +500,7 @@ pub fn restore(install: &Path, targets: &[Target], log: &mut dyn FnMut(String)) 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileState {
     Original,
+    /// `offline: Some(false)` = an older version's "startup files from the server" mode.
     Patched { auth: Option<String>, offline: Option<bool> },
     Unknown,
     Missing,
@@ -463,7 +536,8 @@ pub fn status(install: &Path, targets: &[Target]) -> Status {
     }
     let mut warnings = Vec::new();
     let all_orig = files.iter().all(|(_, s)| *s == FileState::Original);
-    let all_patched = files.iter().all(|(_, s)| matches!(s, FileState::Patched { .. }));
+    // Targets the patch leaves unchanged count as patched while they are original.
+    let all_patched = files.iter().zip(targets).all(|((_, s), t)| matches!(s, FileState::Patched { .. }) || (!changes(t) && *s == FileState::Original));
     let summary = if all_orig {
         "Original".to_string()
     } else if all_patched {
@@ -472,23 +546,25 @@ pub fn status(install: &Path, targets: &[Target]) -> Status {
         let best = auths.iter().find(|a| a.contains(':')).or(auths.first()).map(|s| s.to_string()).unwrap_or_else(|| "?".into());
         let host_of = |a: &str| a.split(':').next().unwrap_or("").to_string();
         let consistent = auths.iter().all(|a| host_of(a) == host_of(&best));
-        let offs: Vec<bool> = files.iter().filter_map(|(_, s)| if let FileState::Patched { offline: Some(o), .. } = s { Some(*o) } else { None }).collect();
-        let offline = offs.iter().all(|&o| o);
-        let online = offs.iter().all(|&o| !o);
-        if !consistent || (!offline && !online) {
+        let from_server = files.iter().any(|(_, s)| matches!(s, FileState::Patched { offline: Some(false), .. }));
+        if !consistent {
             "Mixed (some files patched)".to_string()
-        } else if offline {
-            let missing: Vec<&str> = ORIGINALS.iter().map(|o| o.rel).chain(["patches/server_ip.txt"]).filter(|r| !join_rel(&join_rel(install, LOCAL_DIR), r).is_file()).collect();
+        } else if from_server {
+            format!("Patched -> {best} by an older version (startup files from the server): Apply again")
+        } else {
+            let root = if join_rel(install, LOCAL_DIR).is_dir() || !join_rel(install, LEGACY_LOCAL_DIR).is_dir() { LOCAL_DIR } else { LEGACY_LOCAL_DIR };
+            let missing: Vec<&str> = ORIGINALS.iter().map(|o| o.rel).chain(["patches/server_ip.txt"]).filter(|r| !join_rel(&join_rel(install, root), r).is_file()).collect();
             if !missing.is_empty() {
                 warnings.push(format!("local copies missing: {}", missing.join(", ")));
             }
-            format!("Patched -> {best}, offline bootstrap")
-        } else {
-            format!("Patched -> {best}, bootstrap from {best}")
+            format!("Patched -> {best}")
         }
     } else {
         "Mixed (some files patched)".to_string()
     };
+    if join_rel(install, LEGACY_DIR).is_dir() && summary != "Original" {
+        warnings.push("patched by tef-modder 0.2 or older: Apply again to update it (it also puts back the game texts that version changed)".into());
+    }
     // Absolute local references must point into this install (it may have been moved or copied).
     let mut stale = None;
     for t in targets {
@@ -508,7 +584,7 @@ pub fn status(install: &Path, targets: &[Target]) -> Status {
     }
     for (_, s) in &files {
         if *s == FileState::Unknown {
-            warnings.push("a target file has unknown content (not the original, not a tef-modder patch)".into());
+            warnings.push("a target file has unknown content (not the original, not a patch by this tool)".into());
             break;
         }
     }
@@ -519,13 +595,14 @@ pub fn status(install: &Path, targets: &[Target]) -> Status {
     Status { summary, files, warnings }
 }
 
-/// Every remaining original-host reference in the graphs and the local copies (backups excluded).
+/// Every original-host reference the game still uses, in the graphs and the local copies (backups excluded).
+/// Mentions inside text the player reads (credits, menus, news) are left as the game ships them and not counted.
 pub fn verify(install: &Path) -> Vec<(String, Hit)> {
     let mut out = Vec::new();
-    let skip = join_rel(install, BACKUP_DIR);
-    let local = join_rel(install, "tefmod/local");
-    fn walk(d: &Path, skip: &Path, out: &mut Vec<PathBuf>) {
-        if d == skip {
+    let skip = [join_rel(install, BACKUP_DIR), join_rel(install, LEGACY_BACKUP_DIR)];
+    let locals = [join_rel(install, &format!("{DATA_DIR}/local")), join_rel(install, &format!("{LEGACY_DIR}/local"))];
+    fn walk(d: &Path, skip: &[PathBuf], out: &mut Vec<PathBuf>) {
+        if skip.iter().any(|s| s == d) {
             return;
         }
         if let Ok(rd) = std::fs::read_dir(d) {
@@ -544,13 +621,13 @@ pub fn verify(install: &Path) -> Vec<(String, Hit)> {
     walk(install, &skip, &mut files);
     for p in files {
         let is_cgr = p.extension().map_or(false, |e| e.eq_ignore_ascii_case("cgr"));
-        if !is_cgr && !p.starts_with(&local) {
+        if !is_cgr && !locals.iter().any(|l| p.starts_with(l)) {
             continue;
         }
         let Ok(d) = std::fs::read(&p) else { continue };
         let hits = match (is_cgr, CgrFile::parse(&d)) {
             (true, Ok(f)) => {
-                let mut h = patch::scan_hosts(&f.body);
+                let mut h = patch::functional_hits(&f.body);
                 h.extend(patch::scan_hosts(&f.trailer));
                 h
             }

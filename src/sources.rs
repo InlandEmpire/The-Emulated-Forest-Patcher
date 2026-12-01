@@ -1,4 +1,5 @@
-//! Where the originals of the static bootstrap files come from. No network here.
+//! Where the originals of the static startup files come from: the player's own PC only. This program has no
+//! network code.
 
 use crate::rules::{Original, ORIGINALS};
 use crate::util::{join_rel, sha256_hex};
@@ -7,7 +8,9 @@ use std::path::{Path, PathBuf};
 
 /// Pristine (unpatched) copies kept inside the install once obtained, so a later Apply with another host needs
 /// no source again. Part of the backup area: Restore keeps it.
-pub const PRISTINE_DIR: &str = "tefmod/original/bootstrap/TheEndlessForest";
+pub const PRISTINE_DIR: &str = "deermuda/original/bootstrap/TheEndlessForest";
+/// The same, as kept by tef-modder 0.2 and older.
+pub const LEGACY_PRISTINE_DIR: &str = "tefmod/original/bootstrap/TheEndlessForest";
 
 #[derive(Debug, Clone)]
 pub struct Obtained {
@@ -80,8 +83,7 @@ pub fn client_cache_dirs() -> Vec<PathBuf> {
     out
 }
 
-/// A user-picked folder may be the `TheEndlessForest` folder itself or one that contains it (e.g. the emulator's
-/// `serve`).
+/// A user-picked folder may be the `TheEndlessForest` folder itself or one that contains it.
 pub fn normalize_user_folder(p: &Path) -> PathBuf {
     let sub = p.join("TheEndlessForest");
     if sub.is_dir() && !p.join("patches").is_dir() {
@@ -111,25 +113,22 @@ fn try_dir(dir: &Path, label: &str, out: &mut Originals, log: &mut dyn FnMut(Str
     }
 }
 
-/// Gather the originals: (0) pristine copies from an earlier Apply, (1) the client's own web cache, (2) the
-/// user's folder, (3) whatever an explicit web fetch returned.
-pub fn gather(install: &Path, user_folder: Option<&Path>, fetched: Option<&Originals>, log: &mut dyn FnMut(String)) -> Originals {
-    gather_from(install, &client_cache_dirs(), user_folder, fetched, log)
+/// Gather the originals: (0) pristine copies from an earlier Apply, (1) the client's own web cache (filled when the
+/// game itself last ran online), (2) the user's folder.
+pub fn gather(install: &Path, user_folder: Option<&Path>, log: &mut dyn FnMut(String)) -> Originals {
+    gather_from(install, &client_cache_dirs(), user_folder, log)
 }
 
-pub fn gather_from(install: &Path, caches: &[PathBuf], user_folder: Option<&Path>, fetched: Option<&Originals>, log: &mut dyn FnMut(String)) -> Originals {
+pub fn gather_from(install: &Path, caches: &[PathBuf], user_folder: Option<&Path>, log: &mut dyn FnMut(String)) -> Originals {
     let mut out = Originals::default();
-    try_dir(&join_rel(install, PRISTINE_DIR), "kept copy from an earlier Apply", &mut out, log);
+    for dir in [PRISTINE_DIR, LEGACY_PRISTINE_DIR] {
+        try_dir(&join_rel(install, dir), "kept copy from an earlier Apply", &mut out, log);
+    }
     for d in caches {
         try_dir(d, "client web cache", &mut out, log);
     }
     if let Some(u) = user_folder {
         try_dir(&normalize_user_folder(u), "chosen folder", &mut out, log);
-    }
-    if let Some(f) = fetched {
-        for (k, v) in &f.files {
-            out.files.entry(k).or_insert_with(|| v.clone());
-        }
     }
     out
 }
@@ -139,7 +138,7 @@ mod tests {
     use super::*;
 
     fn tmpdir(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("tefmod-test-{name}-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("dcp-test-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
@@ -168,14 +167,14 @@ mod tests {
         std::fs::create_dir_all(t.parent().unwrap()).unwrap();
         std::fs::write(&t, b"ticket line one\r\nexample.invalid\r\nA Festival\r\n//////////////\r\nexample.invalid").unwrap();
         let mut log = |_s: String| {};
-        let g = gather_from(&inst, &[], Some(&user), None, &mut log);
+        let g = gather_from(&inst, &[], Some(&user), &mut log);
         let got = g.files.get("register/ticket.txt").expect("ticket from user folder");
         assert!(got.source.starts_with("chosen folder"));
         // A pristine copy wins over the user folder.
         let p = join_rel(&inst, &format!("{PRISTINE_DIR}/register/ticket.txt"));
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(&p, b"pristine ticket\r\nexample.invalid\r\nA Festival\r\n//////////////\r\nexample.invalid line").unwrap();
-        let g = gather_from(&inst, &[user.join("TheEndlessForest")], Some(&user), None, &mut log);
+        let g = gather_from(&inst, &[user.join("TheEndlessForest")], Some(&user), &mut log);
         assert!(g.files["register/ticket.txt"].source.starts_with("kept copy"));
         assert!(!g.complete());
         let _ = std::fs::remove_dir_all(&inst);
