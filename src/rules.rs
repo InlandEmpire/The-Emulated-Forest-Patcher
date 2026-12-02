@@ -359,7 +359,7 @@ mod tests {
         // What users may enter: no port other than 80.
         assert!(Server::parse_for_client("forest.example.org:8080").unwrap_err().contains("port 80"));
         assert_eq!(Server::parse_for_client("http://Forest.Example.org:80/").unwrap().http_authority(), "forest.example.org");
-        assert_eq!(Server::parse_for_client("136.38.0.1").unwrap().http_authority(), "136.38.0.1");
+        assert_eq!(Server::parse_for_client("203.0.113.1").unwrap().http_authority(), "203.0.113.1");
         for bad in ["", "   ", "http://", "https://x.org", "a/b", "300.1.1.1", "host:0", "host:99999", "-a.org", "a..b", "tale-of-tales.com", "www.Tale-of-Tales.com", "x@y", "1.2.3.4.5:"] {
             assert!(Server::parse(bad).is_err(), "{bad}");
         }

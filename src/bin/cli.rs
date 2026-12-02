@@ -13,6 +13,9 @@ const USAGE: &str = "deermuda-client-patcher-cli <command>
   verify   <install>                      list original hosts the game still uses
   apply    <install> --server HOST [--source DIR]      (HOST = name or IPv4, no port)
   restore  <install>
+  set-symbol --server HOST --name ACCOUNT --symbol SYMBOL
+                                          ask the Deermuda server to give the account this symbol; reads the
+                                          password from the first line of stdin (HOST may carry :port here)
 developer:
   roundtrip <dir|file>...                 decrypt + re-encrypt every .cgr, must be byte-identical
   scan <file.cgr>...                      list rewritable references and unrewritable hits
@@ -86,6 +89,19 @@ fn main() -> ExitCode {
             println!("Status: {}", patcher::status(&inst, TARGETS).summary);
             Ok(())
         }),
+        "set-symbol" => (|| {
+            let server = Server::parse(&arg_value(&args, "--server").ok_or("--server is required")?)?;
+            let name = arg_value(&args, "--name").ok_or("--name is required")?;
+            let sym = arg_value(&args, "--symbol").ok_or("--symbol is required")?;
+            eprintln!("password for {name} (first line of stdin):");
+            let mut pass = String::new();
+            std::io::stdin().read_line(&mut pass).map_err(|e| e.to_string())?;
+            // PowerShell may pipe text with a UTF-8 byte order mark in front
+            let pass = pass.trim_start_matches('\u{feff}').trim_end_matches(['\r', '\n']);
+            let msg = deermuda_patcher::symbol::set_symbol(&server, &name, pass, &sym)?;
+            println!("{msg}");
+            Ok(())
+        })(),
         "roundtrip" => roundtrip(&args[1..]),
         "scan" => {
             for f in &args[1..] {

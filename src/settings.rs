@@ -9,6 +9,8 @@ pub struct Settings {
     pub server: String,
     pub source_folder: String,
     pub symbol: String,
+    /// Account name for "Set symbol" (the password is never saved).
+    pub account: String,
 }
 
 pub fn path() -> Option<PathBuf> {
@@ -32,6 +34,7 @@ impl Settings {
                 "server" => s.server = v,
                 "source_folder" => s.source_folder = v,
                 "symbol" => s.symbol = v,
+                "account" => s.account = v,
                 _ => {}
             }
         }
@@ -40,7 +43,14 @@ impl Settings {
 
     pub fn render(&self) -> String {
         let clean = |v: &str| v.replace(['\r', '\n'], " ");
-        format!("install={}\nserver={}\nsource_folder={}\nsymbol={}\n", clean(&self.install), clean(&self.server), clean(&self.source_folder), clean(&self.symbol))
+        format!(
+            "install={}\nserver={}\nsource_folder={}\nsymbol={}\naccount={}\n",
+            clean(&self.install),
+            clean(&self.server),
+            clean(&self.source_folder),
+            clean(&self.symbol),
+            clean(&self.account)
+        )
     }
 
     pub fn load() -> Settings {
@@ -62,8 +72,9 @@ mod tests {
 
     #[test]
     fn roundtrip() {
-        let s = Settings { install: r"C:\x y".into(), server: "h:81".into(), source_folder: String::new(), symbol: "abcd".into() };
+        let s = Settings { install: r"C:\x y".into(), server: "h:81".into(), source_folder: String::new(), symbol: "2AQet".into(), account: "Deer Fawn".into() };
         assert_eq!(Settings::parse(&s.render()), s);
+        assert!(!s.render().contains("pass"), "no password is ever written");
         // an old settings file with the removed `offline` key still loads
         assert_eq!(Settings::parse("install=C:\\g\noffline=0\nserver=h\n").server, "h");
     }

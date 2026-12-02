@@ -42,6 +42,10 @@ mod gui {
     const ID_FOLDER: u16 = 107;
     const ID_SYMBOL: u16 = 109;
     const ID_VERIFY: u16 = 110;
+    const ID_ACCOUNT: u16 = 111;
+    const ID_PASSWORD: u16 = 112;
+    const ID_SETSYM: u16 = 113;
+    const ID_SYMRESULT: u16 = 114;
 
     // Plain Win32 values (kept local so the code does not depend on how a binding types them).
     const WM_APP_WORK: u32 = 0x8000 + 1; // WM_APP + 1
@@ -55,6 +59,7 @@ mod gui {
     const ES_MULTILINE: u32 = 0x0004;
     const ES_AUTOVSCROLL: u32 = 0x0040;
     const ES_READONLY: u32 = 0x0800;
+    const ES_PASSWORD: u32 = 0x0020;
     const BS_PUSHBUTTON: u32 = 0;
     const SS_LEFT: u32 = 0;
     const SS_ENDELLIPSIS: u32 = 0x4000;
@@ -77,6 +82,8 @@ mod gui {
         Refs(usize),
         Originals(String),
         AccessDenied(PathBuf),
+        /// The server's answer to "Set symbol" (Ok: set; Err: why not).
+        SymbolResult(Result<String, String>),
         Done,
     }
 
@@ -98,6 +105,9 @@ mod gui {
         server: HWND,
         originals: HWND,
         symbol: HWND,
+        account: HWND,
+        password: HWND,
+        sym_result: HWND,
         status: HWND,
         refs: HWND,
         log: HWND,
@@ -164,6 +174,7 @@ mod gui {
             server: get_text(ui.server).trim().to_string(),
             source_folder: ui.source_folder.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
             symbol: get_text(ui.symbol).trim().to_string(),
+            account: get_text(ui.account).trim().to_string(),
         };
         let _ = s.save();
     }
@@ -371,14 +382,40 @@ mod gui {
     }
 
     fn on_symbol_changed(ui: &mut Ui) {
-        let s = get_text(ui.symbol);
-        match symbol::check(&s) {
-            SymbolCheck::Warning(wn) => append_log(ui.log, &format!("Symbol: {wn} (saved anyway)")),
-            SymbolCheck::Ok => append_log(ui.log, &format!("Symbol '{}' saved (not sent anywhere yet).", s.trim())),
-            SymbolCheck::Empty => {}
+        if let SymbolCheck::Warning(wn) = symbol::check(&get_text(ui.symbol)) {
+            set_text(ui.sym_result, &wn);
         }
-        let _ = symbol::set_symbol(s.trim());
         save_settings(ui);
+    }
+
+    /// "Set symbol": ask the server entered above to give the account the symbol. The server's answer (also "not
+    /// allowed on this server") appears under the button and in the log.
+    fn on_set_symbol(ui: &mut Ui) {
+        if ui.busy {
+            return;
+        }
+        let say = |ui: &Ui, s: &str| {
+            set_text(ui.sym_result, s);
+            append_log(ui.log, &format!("Set symbol: {s}"));
+        };
+        let server = match Server::parse_for_client(&get_text(ui.server)) {
+            Ok(s) => s,
+            Err(e) => return say(ui, &format!("Server: {e}")),
+        };
+        let sym = get_text(ui.symbol).trim().to_string();
+        match symbol::check(&sym) {
+            SymbolCheck::Empty => return say(ui, "Enter the symbol first."),
+            SymbolCheck::Warning(wn) => return say(ui, &wn),
+            SymbolCheck::Ok => {}
+        }
+        let (name, pass) = (get_text(ui.account).trim().to_string(), get_text(ui.password));
+        if name.is_empty() || pass.is_empty() {
+            return say(ui, "Enter your account name and password.");
+        }
+        save_settings(ui);
+        set_text(ui.sym_result, &format!("Asking {}...", server.host));
+        append_log(ui.log, &format!("--- Set symbol {sym} for {name} on {} (TCP port 80)", server.host));
+        start_job(ui, move || post(Msg::SymbolResult(symbol::set_symbol(&server, &name, &pass, &sym))));
     }
 
     fn on_access_denied(ui: &mut Ui, p: &Path) {
@@ -422,6 +459,14 @@ mod gui {
                 Msg::Refs(n) => set_text(ui.refs, &if n == usize::MAX { String::new() } else { format!("Original hosts the game still uses: {n}") }),
                 Msg::Originals(s) => set_text(ui.originals, &s),
                 Msg::AccessDenied(p) => on_access_denied(ui, &p),
+                Msg::SymbolResult(r) => {
+                    let (shown, logged) = match &r {
+                        Ok(m) => (m.clone(), format!("Set symbol: server says: {m}")),
+                        Err(e) => (format!("Not set: {e}"), format!("Set symbol: not set: {e}")),
+                    };
+                    set_text(ui.sym_result, &shown);
+                    append_log(ui.log, &logged);
+                }
                 Msg::Done => set_busy(ui, false),
             });
         }
@@ -443,6 +488,8 @@ mod gui {
                         set_busy(ui, busy);
                     }
                     (ID_SYMBOL, EN_KILLFOCUS) => on_symbol_changed(ui),
+                    (ID_ACCOUNT, EN_KILLFOCUS) => save_settings(ui),
+                    (ID_SETSYM, BN_CLICKED) => on_set_symbol(ui),
                     (ID_INSTALL, EN_KILLFOCUS) => {
                         let p = install_path(ui);
                         if !ui.busy && install::is_valid_install(&p) {
@@ -535,7 +582,7 @@ mod gui {
                 GetStockObject(DEFAULT_GUI_FONT) as HFONT
             };
 
-            let (cw, ch) = (560, 500);
+            let (cw, ch) = (560, 566);
             let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
             let mut r = RECT { left: 0, top: 0, right: (cw as f32 * scale) as i32, bottom: (ch as f32 * scale) as i32 };
             AdjustWindowRectEx(&mut r, style, 0, 0);
@@ -564,15 +611,24 @@ mod gui {
 
             c("STATIC", "Symbol (pictogram):", st, 0, 12, 147, 110, 18, 0);
             let symbol_e = c("EDIT", "", ed, edge, 125, 144, 60, 23, ID_SYMBOL);
-            c("STATIC", "4 letters - not sent anywhere yet", st, 0, 193, 147, 300, 18, 0);
+            c("STATIC", "4 characters, e.g. AQet (2AQet: glyph set 2). Sent to the server above with Set symbol.", st, 0, 193, 141, 355, 32, 0);
 
-            let status = c("STATIC", "Status: reading the game files...", st | SS_PATHELLIPSIS, 0, 12, 182, 536, 18, 0);
-            let refs = c("STATIC", "", st, 0, 12, 204, 420, 18, 0);
-            let verify = c("BUTTON", "Verify", bt, 0, 462, 199, 86, 24, ID_VERIFY);
+            c("STATIC", "Account name:", st, 0, 12, 182, 110, 18, 0);
+            let account_e = c("EDIT", "", ed, edge, 125, 179, 140, 23, ID_ACCOUNT);
+            c("STATIC", "Password:", st, 0, 275, 182, 60, 18, 0);
+            let password_e = c("EDIT", "", ed | ES_PASSWORD, edge, 338, 179, 108, 23, ID_PASSWORD);
+            let setsym = c("BUTTON", "Set symbol", bt, 0, 452, 178, 96, 25, ID_SETSYM);
+            let sym_result = c("STATIC", "", st, 0, 125, 208, 423, 32, ID_SYMRESULT);
 
-            let log = c("EDIT", "", WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY, edge, 12, 231, 536, 257, 0);
+            let status = c("STATIC", "Status: reading the game files...", st | SS_PATHELLIPSIS, 0, 12, 248, 536, 18, 0);
+            let refs = c("STATIC", "", st, 0, 12, 270, 420, 18, 0);
+            let verify = c("BUTTON", "Verify", bt, 0, 462, 265, 86, 24, ID_VERIFY);
 
-            SendMessageW(symbol_e, EM_SETLIMITTEXT, 8, 0);
+            let log = c("EDIT", "", WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY, edge, 12, 297, 536, 257, 0);
+
+            SendMessageW(symbol_e, EM_SETLIMITTEXT, 5, 0);
+            SendMessageW(account_e, EM_SETLIMITTEXT, 64, 0);
+            SendMessageW(password_e, EM_SETLIMITTEXT, 128, 0);
             LOG_HWND.with(|c| c.set(log as usize));
 
             // Pre-fill: settings first, then detection.
@@ -587,6 +643,7 @@ mod gui {
             set_text(install_e, &inst.display().to_string());
             set_text(server_e, &s.server);
             set_text(symbol_e, &s.symbol);
+            set_text(account_e, &s.account);
             let source_folder = (!s.source_folder.is_empty()).then(|| PathBuf::from(&s.source_folder));
 
             let mut ui = Ui {
@@ -595,11 +652,14 @@ mod gui {
                 server: server_e,
                 originals,
                 symbol: symbol_e,
+                account: account_e,
+                password: password_e,
+                sym_result,
                 status,
                 refs,
                 log,
                 apply,
-                buttons: vec![browse, restore, folder, verify],
+                buttons: vec![browse, restore, folder, verify, setsym],
                 source_folder,
                 busy: false,
                 scale,
