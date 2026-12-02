@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <!-- Template: build.rs replaces @VERSION@ with the Cargo.toml version (as a.b.c.0) and embeds the result. -->
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="Deermuda-Client-Patcher" version="@VERSION@"/>
+  <assemblyIdentity type="win32" name="Deermuda-Client-Launcher" version="@VERSION@"/>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>

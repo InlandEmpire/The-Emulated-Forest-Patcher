@@ -2,8 +2,9 @@
 //!
 //! Every reference to an original host in a graph is one of four kinds:
 //! - [`Kind::Static`]: URL of a static startup file -> the local copy inside the game folder;
-//! - [`Kind::Dynamic`]: login / spell-saving PHP endpoints -> same path and query on the custom host;
-//! - [`Kind::DpHost`]: a bare DirectPlay host -> the custom host (no port);
+//! - [`Kind::Dynamic`]: login / spell-saving PHP endpoints -> same path and query on [`Config::web`]: the
+//!   launcher's bridge ([`BRIDGE_HOST`]), which carries them to the server over TLS;
+//! - [`Kind::DpHost`]: a bare DirectPlay host -> the server's host (no port);
 //! - [`Kind::Text`]: host names inside text. Only data buffers the game uses (`BUDA`, the festival ticket) are
 //!   rewritten. Text the player reads (menus, credits, news) and comments are left exactly as the game ships them;
 //!   the one exception is [`LABEL_PREFIX`], a line added to the Network page saying the game is patched for
@@ -39,9 +40,14 @@ pub const LEGACY_BACKUP_DIR: &str = "tefmod/original";
 /// followed by the server's host. The game's own text before it is kept exactly.
 pub const LABEL_PREFIX: &str = "\r\n\r\nDeermuda patch active - server: ";
 
+/// Where the game sends its web requests (login, spell saving): the launcher's bridge on a loopback address of this
+/// PC, port 80. The game can only speak plain HTTP; the bridge carries the requests to the server over TLS. A
+/// loopback address of its own (not 127.0.0.1) so it never collides with a web server or a local Deermuda.
+pub const BRIDGE_HOST: &str = "127.0.0.77";
+
 /// The label line for `cfg`.
 pub fn label(cfg: &Config) -> Vec<u8> {
-    format!("{LABEL_PREFIX}{}", cfg.server.host).into_bytes()
+    format!("{LABEL_PREFIX}{}", cfg.server.http_authority()).into_bytes()
 }
 
 /// `v` without a label appended by [`label`] (any host), or `v` itself.
@@ -135,19 +141,9 @@ impl Server {
         Ok(Server { host, port: port.filter(|&p| p != 80) })
     }
 
-    /// What the user may type for a real client: like [`Server::parse`], but an HTTP port other than 80 is
-    /// refused. The game stores every download in a cache folder named after the host, and Windows does not allow
-    /// `:` in folder names, so with `host:port` the login fails ("Something went wrong. Please try again.") -
-    /// observed with Deermuda. (`parse` still reads such addresses back from files patched earlier.)
-    pub fn parse_for_client(input: &str) -> Result<Server, String> {
-        let s = Server::parse(input)?;
-        if let Some(p) = s.port {
-            return Err(format!(
-                "port {p}: the game can only log in on port 80 (it names its cache folder after the server, and Windows does not allow ':' in folder names). Enter just '{}' and make the server answer HTTP on port 80.",
-                s.host
-            ));
-        }
-        Ok(s)
+    /// The TCP port of the server's login (and of its encrypted connection).
+    pub fn tcp_port(&self) -> u16 {
+        self.port.unwrap_or(80)
     }
 
     /// `host` or `host:port` for HTTP URLs.
@@ -162,14 +158,29 @@ impl Server {
 /// How a patch is configured. Static startup files always come from local copies inside the game folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
+    /// The Deermuda server: the DirectPlay host, and the server named on the Network page.
     pub server: Server,
+    /// The `host[:port]` of the game's web requests: [`BRIDGE_HOST`] (the launcher), or the server itself in
+    /// patches by Deermuda-Client-Patcher 0.4.0 and older (plain HTTP, read back for Restore and status).
+    pub web: String,
     /// How graphs refer to the local copies folder: [`LOCAL_DIR`] (relative) or an absolute path.
     pub local_base: String,
 }
 
 impl Config {
+    /// The launcher's patch: web requests go to the bridge, the game itself to `server`.
     pub fn new(server: Server) -> Config {
-        Config { server, local_base: LOCAL_DIR.to_string() }
+        Config { server, web: BRIDGE_HOST.to_string(), local_base: LOCAL_DIR.to_string() }
+    }
+
+    /// A patch of Deermuda-Client-Patcher 0.4.0 and older: everything straight to `server`.
+    pub fn direct(server: Server) -> Config {
+        Config { web: server.http_authority(), server, local_base: LOCAL_DIR.to_string() }
+    }
+
+    /// Web requests go through the launcher's bridge.
+    pub fn bridged(&self) -> bool {
+        self.web == BRIDGE_HOST
     }
 }
 
@@ -230,16 +241,15 @@ const TEXT_PATTERNS: &[&str] = &[
     "88.214.57.136",
 ];
 
-/// Replacement for one text pattern.
+/// Replacement for one text pattern: web addresses become [`Config::web`], DirectPlay hosts the server's host.
 fn text_replacement(orig: &[u8], cfg: &Config) -> Vec<u8> {
     let o = orig.to_ascii_lowercase();
-    let auth = cfg.server.http_authority();
     if o.starts_with(b"http://") {
-        format!("http://{auth}").into_bytes()
+        format!("http://{}", cfg.web).into_bytes()
     } else if DP_HOSTS.iter().any(|h| o == h.as_bytes()) {
         cfg.server.host.clone().into_bytes()
     } else {
-        auth.into_bytes()
+        cfg.web.clone().into_bytes()
     }
 }
 
@@ -296,7 +306,7 @@ pub fn classify(s: &[u8]) -> Kind {
 
 /// The new value (without NUL) for an original value of the given kind.
 pub fn rewrite(kind: &Kind, orig: &[u8], cfg: &Config) -> Vec<u8> {
-    let auth = cfg.server.http_authority();
+    let auth = &cfg.web;
     match kind {
         Kind::Static { local_rel, .. } => {
             let sep = if cfg.local_base.contains('\\') { "\\" } else { "/" };
@@ -356,10 +366,10 @@ mod tests {
         assert_eq!(Server::parse(" http://Forest.Example.org:8080/ ").unwrap(), Server { host: "forest.example.org".into(), port: Some(8080) });
         assert_eq!(Server::parse("127.0.0.1").unwrap(), Server { host: "127.0.0.1".into(), port: None });
         assert_eq!(Server::parse("10.0.0.2:80").unwrap().http_authority(), "10.0.0.2");
-        // What users may enter: no port other than 80.
-        assert!(Server::parse_for_client("forest.example.org:8080").unwrap_err().contains("port 80"));
-        assert_eq!(Server::parse_for_client("http://Forest.Example.org:80/").unwrap().http_authority(), "forest.example.org");
-        assert_eq!(Server::parse_for_client("203.0.113.1").unwrap().http_authority(), "203.0.113.1");
+        // the game's requests go to the bridge, so the server may have any TCP port
+        assert_eq!(Server::parse("forest.example.org:8857").unwrap().tcp_port(), 8857);
+        assert_eq!(Server::parse("http://Forest.Example.org:80/").unwrap().http_authority(), "forest.example.org");
+        assert_eq!(Server::parse("203.0.113.1").unwrap().tcp_port(), 80);
         for bad in ["", "   ", "http://", "https://x.org", "a/b", "300.1.1.1", "host:0", "host:99999", "-a.org", "a..b", "tale-of-tales.com", "www.Tale-of-Tales.com", "x@y", "1.2.3.4.5:"] {
             assert!(Server::parse(bad).is_err(), "{bad}");
         }
@@ -383,20 +393,27 @@ mod tests {
     #[test]
     fn rewrites() {
         let c = cfg("example.org:8080");
+        assert!(c.bridged());
         let k = classify(b"http://Tale-of-Tales.com/TheEndlessForest/News.cgr");
         assert_eq!(rewrite(&k, b"", &c), b"deermuda/local/TheEndlessForest/News.cgr");
+        // web requests: the bridge; the game server: the server's host (no port: DirectPlay has its own)
         let o = b"http://tale-of-tales.com/TheEndlessForest/register/logingetdataDEV.php?name=";
-        assert_eq!(rewrite(&classify(o), o, &c), b"http://example.org:8080/TheEndlessForest/register/logingetdataDEV.php?name=");
+        assert_eq!(rewrite(&classify(o), o, &c), b"http://127.0.0.77/TheEndlessForest/register/logingetdataDEV.php?name=");
         assert_eq!(rewrite(&Kind::DpHost, b"thalia.ion.lu", &c), b"example.org");
         let t = b"1234\nthalia.ion.lu\nfest\nhttp://Tale-of-Tales.com/x";
         let k = classify(t);
         let p = rewrite(&k, t, &c);
-        assert_eq!(p, b"1234\nexample.org\nfest\nhttp://example.org:8080/x");
+        assert_eq!(p, b"1234\nexample.org\nfest\nhttp://127.0.0.77/x");
         assert!(!contains_original_host(&p));
         if let Kind::Text { subs } = &k {
             assert_eq!(unrewrite_text(subs, &p, &c).unwrap(), t);
             assert!(unrewrite_text(subs, &p, &cfg("other.org")).is_none());
         }
+        // the older, direct form (Deermuda-Client-Patcher 0.4.0): everything to the server
+        let d = Config::direct(Server::parse("example.org:8080").unwrap());
+        assert!(!d.bridged());
+        assert_eq!(rewrite(&classify(o), o, &d), b"http://example.org:8080/TheEndlessForest/register/logingetdataDEV.php?name=");
+        assert_eq!(rewrite(&classify(t), t, &d), b"1234\nexample.org\nfest\nhttp://example.org:8080/x");
         // Only data buffers are rewritten; text the player reads is not.
         assert!(is_display(b"STVA", &k) && is_display(b"CHCC", &k) && !is_display(b"BUDA", &k));
         assert!(!is_display(b"STVA", &Kind::DpHost));
@@ -407,6 +424,7 @@ mod tests {
         let mut v = b"Some menu text\r\n".to_vec();
         v.extend(label(&cfg("forest.example.org")));
         assert_eq!(&v[16..], b"\r\n\r\nDeermuda patch active - server: forest.example.org");
+        assert!(label(&cfg("forest.example.org:8857")).ends_with(b"server: forest.example.org:8857"));
         assert_eq!(strip_label(&v), b"Some menu text\r\n");
         assert_eq!(strip_label(b"no label"), b"no label");
         assert!(is_local_ref(r"C:\Games\TEF\deermuda\local\TheEndlessForest\News.cgr", "News.cgr"));

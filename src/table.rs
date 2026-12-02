@@ -6,7 +6,7 @@
 //! stored, never game content. The replacement is computed by [`crate::rules`] from the original text; sites in
 //! text the player reads are listed (so Verify and Restore know them) but left unchanged, except [`LABEL_SITES`].
 //!
-//! The site list is produced by `deermuda-client-patcher-cli gen-table <install>` from an untouched install, which
+//! The site list is produced by `deermuda-client-launcher-cli gen-table <install>` from an untouched install, which
 //! also proves that every original-host occurrence in every installed graph is covered.
 
 /// One rewritable reference.

@@ -1,14 +1,14 @@
 //! End-to-end tests on a synthetic install (no game files needed, no network), plus read-only checks against the
 //! real installed client when it is present on this machine (patching happens in memory only).
 
-use deermuda_patcher::cgr::{chunks, CgrFile};
-use deermuda_patcher::edit::{self, Edit};
-use deermuda_patcher::patch;
-use deermuda_patcher::patcher::{self, FileState};
-use deermuda_patcher::rules::{self, Config, Kind, Server, ORIGINALS};
-use deermuda_patcher::sources::{Obtained, Originals};
-use deermuda_patcher::table::{Site, Target};
-use deermuda_patcher::util::{join_rel, sha256_hex};
+use deermuda_launcher::cgr::{chunks, CgrFile};
+use deermuda_launcher::edit::{self, Edit};
+use deermuda_launcher::patch;
+use deermuda_launcher::patcher::{self, FileState};
+use deermuda_launcher::rules::{self, Config, Kind, Server, ORIGINALS};
+use deermuda_launcher::sources::{Obtained, Originals};
+use deermuda_launcher::table::{Site, Target};
+use deermuda_launcher::util::{join_rel, sha256_hex};
 use std::path::{Path, PathBuf};
 
 /// The file whose Network-page texts get the Deermuda line (see `table::LABEL_SITES`).
@@ -228,7 +228,10 @@ fn apply_then_restore_from_backup() {
     assert!(has(&a, format!("{base}\\patches\\WebInterface3.4.cgr\0").as_bytes()));
     assert!(has(&a, format!("{base}\\patches\\WebBasedObjects3.4.cgr\0").as_bytes()));
     assert!(has(&a, format!("{base}\\News.cgr").as_bytes())); // also inside the CHES group link
-    assert!(has(&a, b"http://forest.example.org:8080/TheEndlessForest/register/logingetdataDEV.php?name=someone&pass=secret\0"));
+    // Web requests go to the launcher's bridge (which carries them to the server encrypted), not to the server.
+    assert!(has(&a, b"http://127.0.0.77/TheEndlessForest/register/logingetdataDEV.php?name=someone&pass=secret\0"));
+    assert!(!has(&a, b"http://forest.example.org"));
+    assert_eq!(st.ready_for.as_deref(), Some("forest.example.org:8080"));
     assert!(has(&a, b"STVA\x13\x00\x00\x00forest.example.org\0"));
     assert!(has(&a, b"0000\nforest.example.org\nSome Event\n")); // data buffer: rewritten
     // Text the player reads is left exactly as it was, original website included.
@@ -237,7 +240,7 @@ fn apply_then_restore_from_backup() {
     assert_eq!(stva_value(&b, 0), CREDITS);
     // ...except the one Deermuda line on the Network page.
     let mut want = NETWORK_INFO.to_vec();
-    want.extend_from_slice(b"\r\n\r\nDeermuda patch active - server: forest.example.org");
+    want.extend_from_slice(b"\r\n\r\nDeermuda patch active - server: forest.example.org:8080");
     assert_eq!(stva_value(&b, 33), want);
     edit::check_structure(&a, None).unwrap();
     edit::check_structure(&b, None).unwrap();
@@ -294,6 +297,31 @@ fn idempotent_and_host_switching_never_stacks() {
     assert_original(&fx);
 }
 
+/// A patch by launcher 0.4 (web requests straight to the server, unencrypted) reads as "older version" and is not
+/// ready; patching again moves it to the bridge, and the same server is then ready.
+#[test]
+fn direct_patch_is_older_and_play_updates_it() {
+    let fx = fixture("direct");
+    let s = Server::parse("forest.example.org:8080").unwrap();
+    patcher::apply(&fx.dir, &fx.targets, &Config::direct(s.clone()), &fx.originals, &mut |_| {}).unwrap();
+    assert!(has(&body(&fx.dir, "engine/sub/A.cgr"), b"http://forest.example.org:8080/TheEndlessForest/register/logingetdataDEV.php"));
+    let st = patcher::status(&fx.dir, &fx.targets);
+    assert_eq!(st.summary, "Patched -> forest.example.org:8080 by an older version (login not encrypted): press Play to update it");
+    assert_eq!(st.ready_for, None);
+    patcher::apply(&fx.dir, &fx.targets, &Config::new(s), &fx.originals, &mut |_| {}).unwrap();
+    let st = patcher::status(&fx.dir, &fx.targets);
+    assert_eq!(st.summary, "Patched -> forest.example.org:8080");
+    assert_eq!(st.ready_for.as_deref(), Some("forest.example.org:8080"));
+    // the same as a fresh patch of the original
+    for (i, t) in fx.targets.iter().enumerate() {
+        assert_eq!(read(&fx.dir, t.rel), patch::patch_target(t, &fx.orig_bytes[i].1, &eff(&fx.dir, &cfg("forest.example.org:8080"))).unwrap());
+    }
+    // a different server is not ready
+    patcher::restore(&fx.dir, &fx.targets, &mut |_| {}).unwrap();
+    assert_original(&fx);
+    assert_eq!(patcher::status(&fx.dir, &fx.targets).ready_for, None);
+}
+
 #[test]
 fn restore_by_reverse_patch_without_backup() {
     let fx = fixture("reverse");
@@ -322,7 +350,7 @@ fn reapply_without_backup_starts_from_original() {
 /// What tef-modder 0.2 and older left behind: graphs pointing at `<install>\tefmod\local\...`, the display text
 /// rewritten to the server's host (no Deermuda line), and its backups / local copies / manifest in `tefmod\`.
 fn make_legacy_install(fx: &Fixture, host: &str) {
-    let mut c = cfg(host);
+    let mut c = Config::direct(Server::parse(host).unwrap());
     c.local_base = patcher::absolute_local_base(&fx.dir).replace("\\deermuda\\local\\", "\\tefmod\\local\\");
     patcher::apply(&fx.dir, &fx.targets, &c, &fx.originals, &mut |_| {}).unwrap();
     std::fs::rename(fx.dir.join("deermuda"), fx.dir.join("tefmod")).unwrap();
@@ -353,8 +381,9 @@ fn legacy_install_is_recognised_updated_and_migrated() {
     let fx = fixture("legacy");
     make_legacy_install(&fx, "old.example.org");
     let st = patcher::status(&fx.dir, &fx.targets);
-    assert_eq!(st.summary, "Patched -> old.example.org", "{st:?}");
+    assert!(st.summary.starts_with("Patched -> old.example.org by an older version"), "{st:?}");
     assert!(st.warnings.iter().any(|w| w.contains("tef-modder 0.2")), "{:?}", st.warnings);
+    assert_eq!(st.ready_for, None);
     // Apply with the new version: new folder, display text back to the original, label added, old folder gone.
     let mut log = Vec::new();
     let rep = patcher::apply(&fx.dir, &fx.targets, &cfg("new.example.org"), &fx.originals, &mut |l| log.push(l)).unwrap();
@@ -407,7 +436,7 @@ fn any_local_base_length_is_reversible() {
 fn non_ascii_game_folder_gets_an_ascii_path_or_a_clear_refusal() {
     let fx = fixture("forêt-ñ");
     let r = patcher::apply(&fx.dir, &fx.targets, &cfg("na.example.org"), &fx.originals, &mut |_| {});
-    match deermuda_patcher::install::short_path(&fx.dir).filter(|p| p.to_string_lossy().is_ascii()) {
+    match deermuda_launcher::install::short_path(&fx.dir).filter(|p| p.to_string_lossy().is_ascii()) {
         Some(_) => {
             r.unwrap();
             let a = body(&fx.dir, "engine/sub/A.cgr");
@@ -481,16 +510,16 @@ fn refuses_unknown_version_and_missing_originals() {
 #[test]
 fn install_detection_rules() {
     let fx = fixture("detect");
-    assert!(deermuda_patcher::install::is_valid_install(&fx.dir));
-    assert!(!deermuda_patcher::install::is_valid_install(&fx.dir.join("engine")));
+    assert!(deermuda_launcher::install::is_valid_install(&fx.dir));
+    assert!(!deermuda_launcher::install::is_valid_install(&fx.dir.join("engine")));
     std::fs::remove_dir_all(fx.dir.join("data")).unwrap();
-    assert!(!deermuda_patcher::install::is_valid_install(&fx.dir));
-    assert!(deermuda_patcher::install::explain_invalid(&fx.dir).contains("data"));
+    assert!(!deermuda_launcher::install::is_valid_install(&fx.dir));
+    assert!(deermuda_launcher::install::explain_invalid(&fx.dir).contains("data"));
     // On this machine the registry / default folder lead to the real client, when installed.
-    let real = Path::new(deermuda_patcher::install::DEFAULT_INSTALL);
-    if deermuda_patcher::install::is_valid_install(real) {
-        let (p, _) = deermuda_patcher::install::detect().expect("detect finds the real install");
-        assert!(deermuda_patcher::install::is_valid_install(&p));
+    let real = Path::new(deermuda_launcher::install::DEFAULT_INSTALL);
+    if deermuda_launcher::install::is_valid_install(real) {
+        let (p, _) = deermuda_launcher::install::detect().expect("detect finds the real install");
+        assert!(deermuda_launcher::install::is_valid_install(&p));
     }
 }
 
@@ -525,8 +554,8 @@ fn malformed_inputs_never_panic() {
 // Read-only checks against the real files on this machine (skipped when absent). Patching happens in memory.
 
 fn real_install() -> Option<PathBuf> {
-    let p = PathBuf::from(deermuda_patcher::install::DEFAULT_INSTALL);
-    deermuda_patcher::install::is_valid_install(&p).then_some(p)
+    let p = PathBuf::from(deermuda_launcher::install::DEFAULT_INSTALL);
+    deermuda_launcher::install::is_valid_install(&p).then_some(p)
 }
 
 /// The installed file, or - when the install is patched - its byte-exact backup (read only).
@@ -541,7 +570,7 @@ fn real_original(inst: &Path, t: &Target) -> Option<Vec<u8>> {
 fn real_targets_patch_and_unpatch_in_memory() {
     let Some(inst) = real_install() else { return };
     let configs = [cfg("127.0.0.1"), cfg("a-very-long-server-name.forest.example.org:65000"), eff(&inst, &cfg("127.0.0.1")), eff(&inst, &cfg("forest.example.org"))];
-    for t in deermuda_patcher::TARGETS {
+    for t in deermuda_launcher::TARGETS {
         let Some(d) = real_original(&inst, t) else {
             eprintln!("skipping {} (no original copy found)", t.rel);
             continue;
@@ -564,7 +593,7 @@ fn real_targets_patch_and_unpatch_in_memory() {
 #[test]
 fn real_menu_gets_exactly_the_deermuda_line() {
     let Some(inst) = real_install() else { return };
-    let t = deermuda_patcher::TARGETS.iter().find(|t| t.rel == OPTIONS).unwrap();
+    let t = deermuda_launcher::TARGETS.iter().find(|t| t.rel == OPTIONS).unwrap();
     let Some(d) = real_original(&inst, t) else { return };
     let orig = CgrFile::parse(&d).unwrap().body;
     let p = CgrFile::parse(&patch::patch_target(t, &d, &cfg("forest.example.org")).unwrap()).unwrap().body;
@@ -580,17 +609,17 @@ fn real_menu_gets_exactly_the_deermuda_line() {
             changed.push(i as u32);
         }
     }
-    let labels: Vec<u32> = deermuda_patcher::table::LABEL_SITES.iter().map(|(_, _, o)| *o).collect();
+    let labels: Vec<u32> = deermuda_launcher::table::LABEL_SITES.iter().map(|(_, _, o)| *o).collect();
     assert_eq!(changed, labels, "only the Network page texts get the line");
 }
 
 #[test]
 fn real_cached_originals_patch_cleanly() {
-    let dirs = deermuda_patcher::sources::client_cache_dirs();
+    let dirs = deermuda_launcher::sources::client_cache_dirs();
     let Some(dir) = dirs.first() else { return };
     for o in ORIGINALS {
         let Ok(d) = std::fs::read(join_rel(dir, o.rel)) else { continue };
-        assert!(deermuda_patcher::sources::validate(o, &d).unwrap().is_none(), "{} in the cache is not the known original", o.rel);
+        assert!(deermuda_launcher::sources::validate(o, &d).unwrap().is_none(), "{} in the cache is not the known original", o.rel);
         let p = patch::patch_local_copy(o.rel, &d, &cfg("127.0.0.1")).unwrap();
         if o.rel.ends_with(".cgr") {
             let f = CgrFile::parse(&p).unwrap();

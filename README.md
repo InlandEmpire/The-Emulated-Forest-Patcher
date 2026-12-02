@@ -1,144 +1,183 @@
-# Deermuda-Client-Patcher
+# Deermuda-Client-Launcher
 
-Deermuda-Client-Patcher points an installed copy of **The Endless Forest 3** (v3.41) by Tale of Tales at a
-[Deermuda](#deermuda) server of your choice. It contains none of their code or assets: it is an independent work,
-written from scratch, that edits only your own installed copy, on your PC. **Restore default** puts every file it
-touched back to its exact original bytes.
+Deermuda-Client-Launcher logs you in to a [Deermuda](#deermuda) server and starts your installed copy of **The
+Endless Forest 3** (v3.41) by Tale of Tales already logged in there. Your password goes to the server once, over an
+encrypted connection; the game itself never needs it. The launcher contains none of Tale of Tales' code or assets:
+it is an independent work, written from scratch, that edits only your own installed copy, on your PC. **Restore
+default** puts every game file it touched back to its exact original bytes.
 
 > **Disclaimer: built primarily with Claude.** Most of this project, including the analysis of the client's files,
 > the Rust code, the tests and the documentation, was written by Claude (Anthropic's AI assistant) working in
 > Claude Code, directed and tested by a human. Treat it as you would any early-stage code: read it before you rely
 > on it.
 
-**Status: 0.4.0, early.** A small Windows program (one static exe, also meant for Wine) with a command-line twin.
-Version 0.2 (as tef-modder) was played against a Deermuda server on one real Windows 11 install. The 0.3 changes
-are tested on synthetic installs and, in memory, against the real 3.41 files, but **not yet in the running game**
-(see "Not verified").
-
-## What it does
-- The game logs in and plays on the server you enter, instead of the addresses it shipped with.
-- The game's startup files come from local copies in the game folder (`deermuda\local`), made from the originals
-  already on your PC. The patcher never downloads anything. Its only network use is **Set symbol**, which sends
-  your account name, password and chosen symbol to the server you entered, and only when you click it.
-- Text the player reads (menus, credits, news) is left exactly as the game ships it, with one addition: the
-  Network page in the game's menu gets a last line, `Deermuda patch active - server: <your server>`, so you can see
-  the game is patched and where it connects.
-- Backups of every changed file go to `deermuda\original` and are never overwritten. Restore puts the originals back
-  (SHA-256 checked) and removes the local copies.
-- A file that isn't the known 3.41 original is refused, not patched.
-
-## Third-party content
-The patcher ships no game files, and the copies it makes stay in your own game folder. Don't share the game's
-files, patched or not, with anyone, and don't put them on a server or in a fork of this repository: sharing them is
-up to their owners. A Deermuda server doesn't need them.
+**Status: 0.5.0, early.** A small Windows program (one static exe, also meant for Wine) with a command-line twin.
+It needs a server running **Deermuda 0.6.0 or newer**. The login, the encrypted connection and the bridge are tested
+against a real Deermuda server on one PC, with a stand-in for the game; **Play has not yet been tried with the
+running game** (see "Not verified"). This program was called Deermuda-Client-Patcher (0.3-0.4) and tef-modder
+(0.1-0.2).
 
 ## Using it
-1. Run `deermuda-client-patcher.exe`. It finds the game (its uninstall entry in the registry, then
+1. Run `deermuda-client-launcher.exe`. It finds the game (its uninstall entry in the registry, then
    `C:\Program Files (x86)\Tale of Tales\The Endless Forest 3`, otherwise **Browse...**).
-2. **Server**: the Deermuda server's host name or IPv4 address, **no port** (`http://` and a trailing `/` are
-   accepted). The game logs in on TCP **80** and plays on UDP **25857**. Other HTTP ports are refused: the game names
-   its download cache folder after the server, Windows does not allow `:` in folder names, and the login then fails
-   ("Something went wrong").
-3. **Originals**: the line under the server says whether the game's four original startup files are on this PC.
-   They are in the game's own download cache once the game has run online. On a fresh install, start the game once
-   with an internet connection, close it, and try again; or use **Source folder...** to pick a folder on this PC
-   that has them.
-4. **Apply**. The game folder is in Program Files, so Windows will deny access: the patcher shows the exact path and
-   offers to restart itself as administrator (real Windows only). The game must be closed.
-5. The status line is read from the files themselves: `Original`, `Patched -> <server>` or `Mixed (some files
-   patched)`, plus `Original hosts the game still uses: N` (0 after a successful Apply; **Verify** lists them).
+2. **Server**: the server's host name or IPv4 address. Add `:port` only if the server's operator gives you one
+   (`forest.example.org:8443`); without it, port 80.
+3. **Account** and **Password**, then **Log in**. The first time you use a server, the launcher shows the server's key
+   fingerprint (`SHA256:...`) and asks whether to trust it: if the operator published one, check that it is exactly
+   the same. The launcher remembers the key, and from then on refuses any other key for that server (see "The
+   encrypted login").
+4. **Play**. The first time for a server, the launcher sets up the game for it. The game folder is in Program Files,
+   so Windows denies access: the launcher shows the exact path and offers to restart itself as administrator (once
+   per server; real Windows only). Then it starts the game, which logs in by itself.
+5. **Keep the launcher open while you play**: the game's login and spell saving go through it. When the game closes,
+   the launcher says so and stops forwarding.
+
+Always start the game with Play: a Deermuda server only takes logins that come through the launcher, so the game
+started from its own shortcut can't log in. You stay logged in on this PC: next time, just press Play. **Log out** ends the login on the server and on this PC.
+A login you don't use for 30 days ends by itself (log in again).
+
+The status lines are read from the files themselves: `Game: Original`, `Patched -> <server>`, or `Patched -> <server>
+by an older version` (Play updates it), plus `Original hosts the game still uses: N` (0 once set up; **Verify** lists
+them). The **Originals** line says whether the game's four original startup files are on this PC: they are in the
+game's own download cache once the game has run online. On a fresh install, start the game once with an internet
+connection, close it, and press Play again; or use **Source folder...** to pick a folder on this PC that has them.
 
 ### Symbol (pictogram)
-Your symbol is the pictogram other players see over your deer once you log in. A Deermuda server gives each
-account a random one; with **Set symbol** you can choose your own:
-1. **Server**: the server's address (as above). The game doesn't have to be patched for this.
-2. **Symbol**: four characters, one from each group, in this order:
+Your symbol is the pictogram other players see over your deer. A Deermuda server gives each account a random one;
+once logged in, **Set symbol** asks the server for your own choice:
 
-   | Position | Characters |
-   |---|---|
-   | 1 | `A B C D E F G H I J K L M N O` |
-   | 2 | `P Q R S T U V W X Y Z a b c d` |
-   | 3 | `e f g h i j k l m n o p q r s` |
-   | 4 | `t u v w x y z 0 1 2 3 4 5 6 7` |
+| Position | Characters |
+|---|---|
+| 1 | `A B C D E F G H I J K L M N O` |
+| 2 | `P Q R S T U V W X Y Z a b c d` |
+| 3 | `e f g h i j k l m n o p q r s` |
+| 4 | `t u v w x y z 0 1 2 3 4 5 6 7` |
 
-   e.g. `AQet`. Upper and lower case are different. A digit `2`, `3` or `4` in front picks another set of glyphs
-   (`2AQet`); without one, set 1 is used (`1AQet` is the same as `AQet`). The field says which character is wrong.
-3. **Account** and **Password**: the ones you log in to the game with.
-4. **Set symbol**. The line under it shows the server's answer: changed, already yours, taken by another player
-   (every symbol belongs to one account only), wrong account name or password, or that the server doesn't let
-   players choose their own symbol. The game shows the new symbol from your next login.
+One character from each group, in this order, e.g. `AQet`. Upper and lower case are different. A digit `2`, `3` or
+`4` in front picks another set of glyphs (`2AQet`); without one, set 1 is used. The field says which character is
+wrong. The line under the button shows the server's answer: changed, already yours, taken by another player (every
+symbol belongs to one account only), or that the server doesn't let players choose. The game shows the new symbol
+from your next login.
 
-The symbol and account name are saved in `%APPDATA%\Deermuda-Client-Patcher\settings.ini`; the password is never
-saved. The password crosses the internet in plain text, exactly as the game's own login does, so use a password you
-use nowhere else. Set symbol needs Deermuda 0.5.0 or newer; the request goes to the server on port 80.
+## The encrypted login
+The game can only send its login as plain HTTP, readable by anyone on the way. The launcher keeps it off the network:
 
-## Upgrading from tef-modder 0.2
-Run Apply again. The new version recognises the old patch, starts from the originals (the old backups in
-`tefmod\original` are used and moved to `deermuda\original`), puts back the menu, credits and news texts 0.2 had
-changed, adds the Network page line, and removes the old `tefmod` folder. Restore also works directly on an install
-patched by 0.2. Old settings are read once from `%APPDATA%\tef-modder`. The "Use local copies" switch, "Fetch from
-web" and `export-serve` are gone: local copies are always used.
+- **Log in** sends your account name and password to the server over **TLS 1.3**. The server has no certificate; it
+  proves it holds its own key (Ed25519, sent as a raw public key, RFC 7250), and the launcher checks that key against
+  the one you trusted for that server (`host:port`). If the key ever changes, the launcher sends nothing and warns
+  you: that is what someone pretending to be the server would look like. Trust the new key only if the operator told
+  you they replaced it. The trusted keys are in `%APPDATA%\Deermuda-Client-Launcher\trusted-servers.txt`; delete a
+  line to be asked again.
+- The server answers with a **login token**. The launcher keeps the token, never the password, in
+  `%APPDATA%\Deermuda-Client-Launcher\login.dat`, encrypted with Windows' data protection for your user (DPAPI). A
+  token only works over the encrypted connection, ends when you log out, and ends after 30 days without use.
+- **Play** points the game's web requests at the **bridge**, a small listener inside the launcher on `127.0.0.77`
+  port 80. That is a loopback address: only programs on this PC can reach it, and nothing goes on the network in
+  plain text. The bridge forwards each of the game's requests to the server over the pinned TLS connection, putting
+  the token where the game's password would be. It forwards only the game's own requests (GET or HEAD under
+  `/TheEndlessForest/`, no body) and refuses anything that looks like it comes from a web page (an `Origin`,
+  `Referer` or `Sec-Fetch-*` header, or another `Host`), so a website you visit can't use it. Its log shows paths
+  only, never names, passwords or tokens.
+- The game's **saved login** (`userdata\Preferences.cgr`) is set to your account name and the placeholder password
+  `launcher`, with "log in directly" and "connect automatically" on, so the game logs in without asking. No secret
+  is written into the game's files. Every other preference is left as it is. When the game folder is
+  write-protected, Windows gives the game its own copy of that file under `%LOCALAPPDATA%\VirtualStore\...`; the
+  launcher changes the copy the game reads. If you type another account into the game, that login works too: its
+  password goes through the bridge, encrypted, as you typed it. Without the launcher running, nothing logs in: the
+  server refuses any login that doesn't come over its encrypted connection, without looking at the password.
 
-## Troubleshooting: Connect does nothing
-The game only starts networking after it has loaded its startup files. If that fails, or the server's game port is
-unreachable, Connect silently does nothing.
-1. The patcher's status line on that PC must say `Patched -> <address>` with **no port**, and `Original hosts the
-   game still uses: 0`.
-2. The server log while the player clicks Connect: no line at all from their address means the packets don't
-   arrive.
-3. From the player's PC, Deermuda's `tools\check-server.ps1 -Server <address>` tests TCP 80 and UDP 25857 with the
-   game's own packets.
-4. Game folder path with non-English characters: the game engine reads paths in the old Windows code page, so the
-   patcher writes the 8.3 short form of such a path (or refuses if the drive has no short names).
-5. If the game folder was moved, Status warns: Apply again.
+What is not encrypted: the game's play traffic (UDP 25857, positions and actions) goes straight to the server as it
+always did. It carries no password.
 
-## What it changes
+## What it changes in the game
 | Where | What | Becomes |
 |---|---|---|
-| graphs that load the startup files (`WebBasedObjects.cgr`, `News.cgr`, `PreferencesInterface.cgr`, `UserDataManager.cgr`) | the startup files' web addresses | the local copies |
-| login and spell saving (`LoginRequest.cgr`, `UserDataManager.cgr`) | the web host | your server (path and query kept) |
+| graphs that load the startup files (`WebBasedObjects.cgr`, `News.cgr`, `PreferencesInterface.cgr`, `UserDataManager.cgr`) | the startup files' web addresses | local copies in the game folder (`deermuda\local`) |
+| login and spell saving (`LoginRequest.cgr`, `UserDataManager.cgr`) | the web host | the launcher's bridge, `127.0.0.77` (path and query kept) |
 | DirectPlay defaults (`Session ID.cgr`, `player network control.cgr`, `WebBasedObjects3.4.cgr`) and the festival ticket default | game server hosts | your server |
-| `Options.cgr` | the Network page text (each language) | the same text, plus the Deermuda line |
+| `Options.cgr` | the Network page text (each language) | the same text, plus `Deermuda patch active - server: <your server>` |
 | local copies (`WebInterface3.4.cgr`, `WebBasedObjects3.4.cgr`, `ticket.txt`, `server_ip.txt`) | the addresses they load or connect to | the local copies / your server |
+| `userdata\Preferences.cgr` (when you press Play) | the saved login | your account name, the placeholder password, log in directly, connect automatically |
 
-Every site is listed in `src/table_data.rs` (tag, position, original host text) with the target's size and
-SHA-256. Only short host names and URL prefixes are stored, never game content. `deermuda-client-patcher-cli
-gen-table <untouched install>` regenerates the table and fails if any original-host reference in an installed graph
-is not covered. Edits are value rewrites with lengths and sizes fixed up; before anything is written, each patched
-file is re-parsed, structure-checked, scanned, and **reverse-patched in memory back to the exact original**. Writes
-are temp file + atomic rename + re-read, and any failure rolls back everything written in that Apply. Apply always
-starts from the original, so Apply twice or with another host never stacks.
+Text the player reads (menus, credits, news) is left exactly as the game ships it, apart from the Network page line.
+The launcher never downloads anything for the game: the local copies are made from the originals already on your
+PC. Backups of every changed game file go to `deermuda\original` and are never overwritten; Restore puts the
+originals back (SHA-256 checked) and removes the local copies. A file that isn't the known 3.41 original is refused,
+not patched.
+
+Every site is listed in `src/table_data.rs` (tag, position, original host text) with the target's size and SHA-256.
+Only short host names and URL prefixes are stored, never game content. `deermuda-client-launcher-cli gen-table
+<untouched install>` regenerates the table and fails if any original-host reference in an installed graph is not
+covered. Edits are value rewrites with lengths and sizes fixed up; before anything is written, each patched file is
+re-parsed, structure-checked, scanned, and **reverse-patched in memory back to the exact original**. Writes are temp
+file + atomic rename + re-read, and any failure rolls back everything written in that run. Setting up always starts
+from the original, so doing it twice or for another server never stacks.
+
+## Third-party content
+The launcher ships no game files, and the copies it makes stay in your own game folder. Don't share the game's files,
+patched or not, with anyone, and don't put them on a server or in a fork of this repository: sharing them is up to
+their owners. A Deermuda server doesn't need them.
+
+## Upgrading
+From **Deermuda-Client-Patcher 0.3-0.4** or **tef-modder 0.1-0.2**: log in and press Play. The launcher recognises the
+old patch (its game requests went straight to the server, unencrypted), starts from the originals and sets the game
+up for the bridge. Patches by tef-modder 0.2 and older are handled as before (old backups in `tefmod\original` are
+moved to `deermuda\original`, the texts 0.2 had changed are put back, the old folder is removed). Settings are read
+once from `%APPDATA%\Deermuda-Client-Patcher` or `%APPDATA%\tef-modder`. The Apply button is gone (Play sets the game
+up), and so is the old Set symbol that sent your password in plain text.
+
+## Troubleshooting
+- **"answered, but not with Deermuda's encrypted connection"**: the server runs a Deermuda older than 0.6.0, or the
+  address or port is wrong.
+- **The game says "Log in with Deermuda-Client-Launcher."**: it was started from its own shortcut. A Deermuda server
+  only takes logins through the launcher: start the game with Play.
+- **"can't listen on 127.0.0.77:80"**: another program on this PC uses port 80 on that address (rare: most use
+  127.0.0.1 or all addresses, which leaves 127.0.0.77 free). Close it and press Play again.
+- **Connect does nothing**: the game only starts networking after it has loaded its startup files. The status line
+  must say `Patched -> <server>` and `Original hosts the game still uses: 0`. In the server's log, no line at all
+  from the player's address means the game's UDP packets don't arrive; Deermuda's `tools\check-server.ps1 -Server
+  <address>` tests the ports from the player's PC.
+- Game folder path with non-English characters: the game engine reads paths in the old Windows code page, so the
+  launcher writes the 8.3 short form of such a path (or refuses if the drive has no short names).
+- If the game folder was moved, Status warns: press Play to set it up again.
 
 ## Build
 ```powershell
 cargo build --release
 ```
 `x86_64-pc-windows-msvc`, static CRT (`.cargo/config.toml`), `opt-level="z"`, LTO, `panic="abort"`, stripped,
-manifest embedded by `build.rs`. Outputs `target\release\deermuda-client-patcher.exe` (GUI) and
-`deermuda-client-patcher-cli.exe`. Tests: `cargo test` (no network, no game needed; with the game installed they also
-patch and reverse every real target in memory, without writing to the install). GUI: raw Win32 via `windows-sys`.
+manifest embedded by `build.rs`. Outputs `target\release\deermuda-client-launcher.exe` (GUI) and
+`deermuda-client-launcher-cli.exe`. TLS: rustls with the ring provider, no certificate store. Tests: `cargo test` (no
+network beyond this PC, no game needed: a stand-in TLS server checks the key pinning, login, bridge and Play; with
+the game installed they also patch and reverse every real target in memory, without writing to the install). GUI:
+raw Win32 via `windows-sys`.
 
-CLI (`H` = host or IPv4, no port): `deermuda-client-patcher-cli detect | status <dir> | verify <dir> | apply <dir>
---server H [--source DIR] | restore <dir> | set-symbol --server H[:PORT] --name ACCOUNT --symbol SYMBOL` (the
-password is read from the first line of standard input) plus developer commands `roundtrip`, `scan`, `gen-table`.
+CLI (`SERVER` = host or IPv4, optionally `:port`): `deermuda-client-launcher-cli detect | status <dir> | verify
+<dir> | apply <dir> --server SERVER | restore <dir> | trust --server SERVER [--fingerprint SHA256:...] | login
+--server SERVER --name ACCOUNT | logout | whoami | set-symbol --server SERVER --symbol SYMBOL | play <dir> --server
+SERVER [--no-auto-login] | bridge --server SERVER`. `login` reads the password from the first line of standard input.
+Developer commands: `roundtrip`, `scan`, `gen-table`, `prefs`. Set `DEERMUDA_LAUNCHER_HOME` to keep the launcher's
+files in another folder (tests).
 
 ## Wine
-Wine was **not available on the development machine, so the Wine path is untested**. The program avoids anything Wine
-lacks (no .NET, no WebView, no DWM; Set symbol uses a plain TCP socket) and detects Wine to skip the UAC elevation offer.
+Wine was **not available on the development machine, so the Wine path is untested**. The program avoids anything
+Wine lacks (no .NET, no WebView, no DWM) and detects Wine to skip the UAC elevation offer and the VirtualStore copy.
+The saved login uses DPAPI, which Wine provides.
 
 ## Not verified / known limits
-- The 0.3 changes in the running game: the Network page line (does it fit the panel in every language?), and the
-  upgrade of a real install patched by 0.2 (tested on synthetic installs; the new version reads a real 0.2 install
-  correctly).
+- **Play with the running game**: that the game logs in by itself from the saved login, and that every web request
+  it makes (login, the download cache's checks, spell saving) goes through the bridge as the tests expect. Tested
+  with a stand-in game program and with requests shaped like the game's, against a real Deermuda server.
+- Running the game elevated (after the launcher restarted itself as administrator, the game runs elevated too and
+  reads the real preferences file rather than the VirtualStore copy; the launcher sets both).
 - Other Windows versions and other copies of 3.41 (a file that differs from the known original is refused).
 - Wine.
-- The local `ticket.txt` is only read when the login reply carries a festival ticket.
 - A DirectPlay host given as a **name** (only IPv4 addresses were tried).
-- Set symbol was tested against a local Deermuda server, not over the internet; whether every symbol in the
-  ranges, and the glyph sets 2-4, draw in game has not been checked here.
+- Whether every symbol in the ranges, and the glyph sets 2-4, draw in the game.
 
 ## Deermuda
-The server this patcher points the game at is Deermuda, a separate project.
+The server this launcher logs you in to is Deermuda, a separate project. Its `deermuda fingerprint` command prints
+the key fingerprint operators publish for their players.
 
 ## License
 GPL-3.0 (see [LICENSE](LICENSE)).

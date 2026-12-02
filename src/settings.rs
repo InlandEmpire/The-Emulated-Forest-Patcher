@@ -1,5 +1,6 @@
-//! The app's own settings (`%APPDATA%\Deermuda-Client-Patcher\settings.ini`): only to pre-fill the window. The patch
-//! state is always read from the game files, never from here.
+//! The app's own settings (`%APPDATA%\Deermuda-Client-Launcher\settings.ini`): only to pre-fill the window. The patch
+//! state is always read from the game files, never from here. The same folder holds the trusted server keys
+//! ([`crate::trust`]) and the login ([`crate::session`]).
 
 use std::path::PathBuf;
 
@@ -9,17 +10,30 @@ pub struct Settings {
     pub server: String,
     pub source_folder: String,
     pub symbol: String,
-    /// Account name for "Set symbol" (the password is never saved).
+    /// The account name last used (the password is never saved).
     pub account: String,
 }
 
-pub fn path() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("Deermuda-Client-Patcher").join("settings.ini"))
+/// The app's folder in `%APPDATA%` (`DEERMUDA_LAUNCHER_HOME` instead, for tests).
+pub fn dir() -> Option<PathBuf> {
+    if let Some(h) = std::env::var_os("DEERMUDA_LAUNCHER_HOME").filter(|h| !h.is_empty()) {
+        return Some(PathBuf::from(h));
+    }
+    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("Deermuda-Client-Launcher"))
 }
 
-/// Where tef-modder 0.2 and older kept them (read once, when there are no settings of our own yet).
-fn legacy_path() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("tef-modder").join("settings.ini"))
+pub fn path() -> Option<PathBuf> {
+    dir().map(|d| d.join("settings.ini"))
+}
+
+/// Where Deermuda-Client-Patcher 0.3-0.4 and tef-modder 0.2 and older kept them (read while there are no settings of
+/// our own yet).
+fn legacy_paths() -> Vec<PathBuf> {
+    if std::env::var_os("DEERMUDA_LAUNCHER_HOME").is_some_and(|h| !h.is_empty()) {
+        return Vec::new();
+    }
+    let Some(a) = std::env::var_os("APPDATA").map(PathBuf::from) else { return Vec::new() };
+    vec![a.join("Deermuda-Client-Patcher").join("settings.ini"), a.join("tef-modder").join("settings.ini")]
 }
 
 impl Settings {
@@ -54,7 +68,7 @@ impl Settings {
     }
 
     pub fn load() -> Settings {
-        [path(), legacy_path()].into_iter().flatten().find_map(|p| std::fs::read_to_string(p).ok()).map(|t| Settings::parse(&t)).unwrap_or_default()
+        path().into_iter().chain(legacy_paths()).find_map(|p| std::fs::read_to_string(p).ok()).map(|t| Settings::parse(&t)).unwrap_or_default()
     }
 
     pub fn save(&self) -> std::io::Result<()> {

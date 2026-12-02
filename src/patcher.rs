@@ -3,7 +3,7 @@
 
 use crate::cgr::CgrFile;
 use crate::patch::{self, Hit};
-use crate::rules::{Config, Server, BACKUP_DIR, DATA_DIR, LEGACY_BACKUP_DIR, LEGACY_DIR, LEGACY_LOCAL_DIR, LOCAL_DIR, ORIGINALS};
+use crate::rules::{Config, Server, BACKUP_DIR, BRIDGE_HOST, DATA_DIR, LEGACY_BACKUP_DIR, LEGACY_DIR, LEGACY_LOCAL_DIR, LOCAL_DIR, ORIGINALS};
 use crate::sources::{Originals, PRISTINE_DIR};
 use crate::table::Target;
 use crate::util::{join_rel, sha256_hex, write_new, write_verified};
@@ -76,7 +76,16 @@ pub fn changes(t: &Target) -> bool {
     })
 }
 
-/// Hosts recorded in the manifests and in the patched files themselves: the candidates for reverse patching.
+/// The server recorded in the manifest (`host[:port]`), if any.
+fn manifest_server(install: &Path) -> Option<String> {
+    [MANIFEST, LEGACY_MANIFEST]
+        .iter()
+        .filter_map(|mf| std::fs::read_to_string(join_rel(install, mf)).ok())
+        .find_map(|m| m.lines().find_map(|l| l.strip_prefix("server\t").map(|a| a.trim().to_string())))
+}
+
+/// Hosts recorded in the manifests and in the patched files themselves: the candidates for reverse patching, each
+/// as the launcher's patch (web requests to the bridge) and as the older direct one.
 fn candidate_configs(install: &Path, targets: &[Target]) -> Vec<Config> {
     let mut auths: Vec<String> = Vec::new();
     for mf in [MANIFEST, LEGACY_MANIFEST] {
@@ -98,11 +107,12 @@ fn candidate_configs(install: &Path, targets: &[Target]) -> Vec<Config> {
         }
     }
     let mut out: Vec<Config> = Vec::new();
-    for a in auths {
-        if let Ok(server) = Server::parse(&a) {
-            let c = Config::new(server);
-            if !out.contains(&c) {
-                out.push(c);
+    for a in auths.iter().filter(|a| a.as_str() != BRIDGE_HOST) {
+        if let Ok(server) = Server::parse(a) {
+            for c in [Config::new(server.clone()), Config::direct(server)] {
+                if !out.contains(&c) {
+                    out.push(c);
+                }
             }
         }
     }
@@ -305,7 +315,7 @@ pub fn apply(install: &Path, targets: &[Target], cfg: &Config, originals: &Origi
         locals.push((o.rel.to_string(), p, ob.source.clone(), ob.sha256.clone()));
     }
     // server_ip.txt: how the client learns the DirectPlay host. Same format as the original (no newline).
-    locals.push(("patches/server_ip.txt".into(), cfg.server.host.clone().into_bytes(), "written by Deermuda-Client-Patcher".into(), String::new()));
+    locals.push(("patches/server_ip.txt".into(), cfg.server.host.clone().into_bytes(), "written by Deermuda-Client-Launcher".into(), String::new()));
     // ---- write ----
     let mut rb = Rollback { done: Vec::new() };
     let result = (|| -> Result<Vec<String>, Error> {
@@ -381,8 +391,9 @@ pub fn apply(install: &Path, targets: &[Target], cfg: &Config, originals: &Origi
     };
     retire_legacy_folder(install, &mut lines);
     // Manifest (best effort; status never depends on it).
-    let mut m = String::from("deermuda-client-patcher manifest 1\nstate\tpatched\n");
+    let mut m = String::from("deermuda-client-launcher manifest 1\nstate\tpatched\n");
     m.push_str(&format!("server\t{}\n", cfg.server.http_authority()));
+    m.push_str(&format!("web\t{}\n", cfg.web));
     for p in &plan {
         m.push_str(&format!("target\t{}\torig={}\tpatched={}\toriginal-from={}\n", p.rel, sha256_hex(&p.original), sha256_hex(&p.patched), p.from.describe()));
     }
@@ -483,7 +494,7 @@ pub fn restore(install: &Path, targets: &[Target], log: &mut dyn FnMut(String)) 
     }
     let mp = join_rel(install, MANIFEST);
     if mp.exists() || join_rel(install, BACKUP_DIR).exists() {
-        let _ = write_verified(&mp, b"deermuda-client-patcher manifest 1\nstate\trestored\n");
+        let _ = write_verified(&mp, b"deermuda-client-launcher manifest 1\nstate\trestored\n");
     }
     for l in &lines {
         log(l.clone());
@@ -500,8 +511,9 @@ pub fn restore(install: &Path, targets: &[Target], log: &mut dyn FnMut(String)) 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileState {
     Original,
+    /// `web`: where the game's web requests go (the bridge, or a server); `dp`: the game server's host.
     /// `offline: Some(false)` = an older version's "startup files from the server" mode.
-    Patched { auth: Option<String>, offline: Option<bool> },
+    Patched { web: Option<String>, dp: Option<String>, offline: Option<bool> },
     Unknown,
     Missing,
 }
@@ -511,6 +523,9 @@ pub struct Status {
     pub summary: String,
     pub files: Vec<(String, FileState)>,
     pub warnings: Vec<String>,
+    /// Fully patched by this version for this server (`host[:port]`): the game logs in through the launcher's
+    /// bridge. None when not patched, mixed, or patched by an older version.
+    pub ready_for: Option<String>,
 }
 
 /// The state read from the files themselves.
@@ -525,8 +540,8 @@ pub fn status(install: &Path, targets: &[Target]) -> Status {
             Ok(d) => {
                 let reversible = cands.iter().any(|c| patch::unpatch_target(t, &d, c).map(|b| sha256_hex(&b) == t.sha256).unwrap_or(false));
                 if reversible {
-                    let (auth, offline, dp) = CgrFile::parse(&d).map(|f| patch::infer_config(&f.body, t.sites)).unwrap_or((None, None, None));
-                    FileState::Patched { auth: auth.or(dp), offline }
+                    let (web, offline, dp) = CgrFile::parse(&d).map(|f| patch::infer_config(&f.body, t.sites)).unwrap_or((None, None, None));
+                    FileState::Patched { web, dp, offline }
                 } else {
                     FileState::Unknown
                 }
@@ -538,23 +553,37 @@ pub fn status(install: &Path, targets: &[Target]) -> Status {
     let all_orig = files.iter().all(|(_, s)| *s == FileState::Original);
     // Targets the patch leaves unchanged count as patched while they are original.
     let all_patched = files.iter().zip(targets).all(|((_, s), t)| matches!(s, FileState::Patched { .. }) || (!changes(t) && *s == FileState::Original));
+    let mut ready_for = None;
     let summary = if all_orig {
         "Original".to_string()
     } else if all_patched {
-        // The http authority (with port) is in the URL sites; host-only sites only give the host.
-        let auths: Vec<&String> = files.iter().filter_map(|(_, s)| if let FileState::Patched { auth: Some(a), .. } = s { Some(a) } else { None }).collect();
-        let best = auths.iter().find(|a| a.contains(':')).or(auths.first()).map(|s| s.to_string()).unwrap_or_else(|| "?".into());
-        let host_of = |a: &str| a.split(':').next().unwrap_or("").to_string();
-        let consistent = auths.iter().all(|a| host_of(a) == host_of(&best));
+        let webs: Vec<&String> = files.iter().filter_map(|(_, s)| if let FileState::Patched { web: Some(a), .. } = s { Some(a) } else { None }).collect();
+        let dps: Vec<&String> = files.iter().filter_map(|(_, s)| if let FileState::Patched { dp: Some(a), .. } = s { Some(a) } else { None }).collect();
+        let host_of = |a: &str| a.split(':').next().unwrap_or("").to_ascii_lowercase();
+        let bridged = !webs.is_empty() && webs.iter().all(|w| w.as_str() == BRIDGE_HOST);
+        // The server: the game server's host, with the port the manifest recorded for it. In an older (direct)
+        // patch the web authority is the server itself, with its port.
+        let dp_host = dps.first().map(|d| host_of(d));
+        let best = if bridged {
+            let m = manifest_server(install).filter(|m| Some(host_of(m)) == dp_host);
+            m.or_else(|| dps.first().map(|d| d.to_string())).unwrap_or_else(|| "?".into())
+        } else {
+            webs.iter().find(|a| a.contains(':')).or(webs.first()).or(dps.first()).map(|s| s.to_string()).unwrap_or_else(|| "?".into())
+        };
+        let consistent = dps.iter().all(|d| Some(host_of(d)) == Some(host_of(&best))) && (bridged || webs.iter().all(|a| host_of(a) == host_of(&best)));
         let from_server = files.iter().any(|(_, s)| matches!(s, FileState::Patched { offline: Some(false), .. }));
         if !consistent {
             "Mixed (some files patched)".to_string()
         } else if from_server {
-            format!("Patched -> {best} by an older version (startup files from the server): Apply again")
+            format!("Patched -> {best} by an older version (startup files from the server): press Play to update it")
+        } else if !bridged {
+            format!("Patched -> {best} by an older version (login not encrypted): press Play to update it")
         } else {
             let root = if join_rel(install, LOCAL_DIR).is_dir() || !join_rel(install, LEGACY_LOCAL_DIR).is_dir() { LOCAL_DIR } else { LEGACY_LOCAL_DIR };
             let missing: Vec<&str> = ORIGINALS.iter().map(|o| o.rel).chain(["patches/server_ip.txt"]).filter(|r| !join_rel(&join_rel(install, root), r).is_file()).collect();
-            if !missing.is_empty() {
+            if missing.is_empty() {
+                ready_for = Some(best.clone());
+            } else {
                 warnings.push(format!("local copies missing: {}", missing.join(", ")));
             }
             format!("Patched -> {best}")
@@ -563,7 +592,8 @@ pub fn status(install: &Path, targets: &[Target]) -> Status {
         "Mixed (some files patched)".to_string()
     };
     if join_rel(install, LEGACY_DIR).is_dir() && summary != "Original" {
-        warnings.push("patched by tef-modder 0.2 or older: Apply again to update it (it also puts back the game texts that version changed)".into());
+        warnings.push("patched by tef-modder 0.2 or older: press Play to update it (it also puts back the game texts that version changed)".into());
+        ready_for = None;
     }
     // Absolute local references must point into this install (it may have been moved or copied).
     let mut stale = None;
@@ -580,7 +610,8 @@ pub fn status(install: &Path, targets: &[Target]) -> Status {
         }
     }
     if let Some(r) = stale {
-        warnings.push(format!("graphs point at a local copy that does not exist ({r}); was the game folder moved? Apply again"));
+        warnings.push(format!("graphs point at a local copy that does not exist ({r}); was the game folder moved? Press Play to update it"));
+        ready_for = None;
     }
     for (_, s) in &files {
         if *s == FileState::Unknown {
@@ -592,7 +623,7 @@ pub fn status(install: &Path, targets: &[Target]) -> Status {
     for p in crate::install::virtualstore_shadows(install, &rels) {
         warnings.push(format!("Windows VirtualStore shadows a game file and the game will read it instead: {}", p.display()));
     }
-    Status { summary, files, warnings }
+    Status { summary, files, warnings, ready_for }
 }
 
 /// Every original-host reference the game still uses, in the graphs and the local copies (backups excluded).

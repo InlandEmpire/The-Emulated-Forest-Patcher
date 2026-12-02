@@ -1,11 +1,11 @@
-//! Deermuda-Client-Patcher GUI: one small fixed-size raw Win32 window. Contains no patching logic: every button runs
-//! a function of the `deermuda_patcher` library on a worker thread and shows what it logs.
+//! Deermuda-Client-Launcher GUI: one small fixed-size raw Win32 window. Contains no launcher logic: every button runs
+//! a function of the `deermuda_launcher` library on a worker thread and shows what it logs.
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
 #[cfg(not(windows))]
 fn main() {
-    eprintln!("Deermuda-Client-Patcher is a Windows program (it also runs under Wine). Use deermuda-client-patcher-cli on other systems.");
+    eprintln!("Deermuda-Client-Launcher is a Windows program (it also runs under Wine). Use deermuda-client-launcher-cli on other systems.");
 }
 
 #[cfg(windows)]
@@ -15,16 +15,19 @@ fn main() {
 
 #[cfg(windows)]
 mod gui {
+    use deermuda_launcher::client::{self, Problem};
+    use deermuda_launcher::patcher::{self, Error};
+    use deermuda_launcher::play::{self, PlayError};
+    use deermuda_launcher::rules::Server;
+    use deermuda_launcher::session::{self, Login};
+    use deermuda_launcher::settings::Settings;
+    use deermuda_launcher::symbol::{self, SymbolCheck};
+    use deermuda_launcher::tls::ConnectError;
+    use deermuda_launcher::{install, sources, trust, TARGETS};
     use std::cell::RefCell;
     use std::ffi::c_void;
     use std::path::{Path, PathBuf};
-    use std::sync::Mutex;
-    use deermuda_patcher::patcher::{self, Error};
-    use deermuda_patcher::rules::{Config, Server};
-    use deermuda_patcher::settings::Settings;
-    use deermuda_patcher::sources;
-    use deermuda_patcher::symbol::{self, SymbolCheck};
-    use deermuda_patcher::{install, TARGETS};
+    use std::sync::{Arc, Mutex};
     use windows_sys::Win32::Foundation::*;
     use windows_sys::Win32::Graphics::Gdi::*;
     use windows_sys::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
@@ -37,7 +40,7 @@ mod gui {
     const ID_INSTALL: u16 = 101;
     const ID_BROWSE: u16 = 102;
     const ID_SERVER: u16 = 103;
-    const ID_APPLY: u16 = 104;
+    const ID_PLAY: u16 = 104;
     const ID_RESTORE: u16 = 105;
     const ID_FOLDER: u16 = 107;
     const ID_SYMBOL: u16 = 109;
@@ -46,6 +49,10 @@ mod gui {
     const ID_PASSWORD: u16 = 112;
     const ID_SETSYM: u16 = 113;
     const ID_SYMRESULT: u16 = 114;
+    const ID_LOGIN: u16 = 115;
+    const ID_LOGOUT: u16 = 116;
+    const ID_LOGINSTATE: u16 = 117;
+    const ID_LOG: u16 = 118;
 
     // Plain Win32 values (kept local so the code does not depend on how a binding types them).
     const WM_APP_WORK: u32 = 0x8000 + 1; // WM_APP + 1
@@ -61,18 +68,29 @@ mod gui {
     const ES_READONLY: u32 = 0x0800;
     const ES_PASSWORD: u32 = 0x0020;
     const BS_PUSHBUTTON: u32 = 0;
+    const BS_DEFPUSHBUTTON: u32 = 1;
     const SS_LEFT: u32 = 0;
     const SS_ENDELLIPSIS: u32 = 0x4000;
     const SS_PATHELLIPSIS: u32 = 0x8000;
     const MB_OK: u32 = 0;
     const MB_YESNO: u32 = 4;
     const MB_ICONWARNING: u32 = 0x30;
+    const MB_ICONQUESTION: u32 = 0x20;
+    const MB_DEFBUTTON2: u32 = 0x100;
     const IDYES: i32 = 6;
     const BIF_RETURNONLYFSDIRS: u32 = 0x1;
     const BIF_NEWDIALOGSTYLE: u32 = 0x40;
 
     fn w(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// Something to do again once the player has answered a question (trust this key?).
+    #[derive(Clone)]
+    enum Retry {
+        Login { name: String, pass: String },
+        Play,
+        SetSymbol(String),
     }
 
     /// Messages from the worker thread to the window.
@@ -82,8 +100,17 @@ mod gui {
         Refs(usize),
         Originals(String),
         AccessDenied(PathBuf),
+        /// The current login (None: logged out).
+        LoginState(Option<Login>),
+        /// Logged in: forget the typed password.
+        ClearPassword,
+        /// The server's key isn't trusted yet: ask, then `retry`.
+        TrustAsk { server: Server, fingerprint: String, retry: Retry },
+        /// The server's key is not the trusted one.
+        KeyChanged { server: Server, trusted: String, seen: String, retry: Retry },
         /// The server's answer to "Set symbol" (Ok: set; Err: why not).
         SymbolResult(Result<String, String>),
+        Playing(bool),
         Done,
     }
 
@@ -107,15 +134,20 @@ mod gui {
         symbol: HWND,
         account: HWND,
         password: HWND,
+        login_state: HWND,
         sym_result: HWND,
         status: HWND,
         refs: HWND,
         log: HWND,
-        apply: HWND,
+        play: HWND,
+        logout: HWND,
         buttons: Vec<HWND>,
         source_folder: Option<PathBuf>,
         busy: bool,
-        scale: f32,
+        playing: bool,
+        logged_in: bool,
+        /// Started when the current job has finished (after the player answered a question).
+        queued: Option<Retry>,
     }
 
     thread_local! {
@@ -161,11 +193,15 @@ mod gui {
     }
 
     fn message_box(hwnd: HWND, text: &str, flags: u32) -> i32 {
-        unsafe { MessageBoxW(hwnd, w(text).as_ptr(), w("Deermuda-Client-Patcher").as_ptr(), flags) }
+        unsafe { MessageBoxW(hwnd, w(text).as_ptr(), w("Deermuda-Client-Launcher").as_ptr(), flags) }
     }
 
     fn install_path(ui: &Ui) -> PathBuf {
         PathBuf::from(get_text(ui.install).trim())
+    }
+
+    fn server_of(ui: &Ui) -> Result<Server, String> {
+        Server::parse(&get_text(ui.server))
     }
 
     fn save_settings(ui: &Ui) {
@@ -185,8 +221,9 @@ mod gui {
             for b in &ui.buttons {
                 EnableWindow(*b, if busy { 0 } else { 1 });
             }
-            let can_apply = !busy && !get_text(ui.server).trim().is_empty();
-            EnableWindow(ui.apply, if can_apply { 1 } else { 0 });
+            let has_server = !get_text(ui.server).trim().is_empty();
+            EnableWindow(ui.play, if !busy && has_server { 1 } else { 0 });
+            EnableWindow(ui.logout, if !busy && ui.logged_in { 1 } else { 0 });
         }
     }
 
@@ -231,9 +268,12 @@ mod gui {
         }
     }
 
-    /// Status + verify + originals, read from the files.
-    fn refresh_job(install: PathBuf, folder: Option<PathBuf>) -> impl FnOnce() + Send + 'static {
+    /// Status + verify + originals, read from the files; and the saved login for `server`.
+    fn refresh_job(install: PathBuf, folder: Option<PathBuf>, server: Option<Server>) -> impl FnOnce() + Send + 'static {
         move || {
+            if let Some(s) = &server {
+                post(Msg::LoginState(session::load().filter(|l| l.is_for(s))));
+            }
             if !install::is_valid_install(&install) {
                 post(Msg::Status { summary: "no game folder selected".into(), warnings: vec![install::explain_invalid(&install)] });
                 post(Msg::Refs(usize::MAX));
@@ -246,56 +286,151 @@ mod gui {
         }
     }
 
-    fn report_error(e: &Error) {
-        match e {
-            Error::AccessDenied(p) => post(Msg::AccessDenied(p.clone())),
-            _ => worker_log(format!("ERROR: {e}")),
+    fn refresh(ui: &mut Ui) {
+        let server = server_of(ui).ok();
+        if server.is_none() {
+            show_login(ui, None);
+        }
+        let job = refresh_job(install_path(ui), ui.source_folder.clone(), server);
+        start_job(ui, job);
+    }
+
+    /// A failed call to the server, turned into what the window shows or asks.
+    fn report_problem(server: &Server, p: Problem, retry: Retry) {
+        match p {
+            Problem::Untrusted => match deermuda_launcher::tls::probe(server, std::time::Duration::from_secs(15)) {
+                Ok(fp) => post(Msg::TrustAsk { server: server.clone(), fingerprint: fp, retry }),
+                Err(e) => worker_log(format!("ERROR: {e}")),
+            },
+            Problem::Connect(ConnectError::KeyChanged { trusted, seen }) => post(Msg::KeyChanged { server: server.clone(), trusted, seen, retry }),
+            Problem::Ended(why) => {
+                let _ = session::clear();
+                post(Msg::LoginState(None));
+                worker_log(why);
+            }
+            p => worker_log(format!("ERROR: {p}")),
         }
     }
 
-    fn on_apply(ui: &mut Ui) {
-        let server = match Server::parse_for_client(&get_text(ui.server)) {
-            Ok(s) => s,
-            Err(e) => {
-                append_log(ui.log, &format!("Server: {e}"));
-                return;
+    fn login_job(server: Server, name: String, pass: String) -> impl FnOnce() + Send + 'static {
+        move || match client::login(&server, &name, &pass) {
+            Ok(l) => {
+                post(Msg::ClearPassword);
+                match session::save(&l) {
+                    Ok(()) => worker_log(format!("Logged in as {} on {} (symbol {}). The launcher keeps a login token, never your password.", l.name, server.http_authority(), l.symbol)),
+                    Err(e) => worker_log(format!("Logged in, but the login can't be saved on this PC ({e}): you will have to log in again next time.")),
+                }
+                post(Msg::LoginState(Some(l)));
             }
+            Err(p) => report_problem(&server, p, Retry::Login { name, pass }),
+        }
+    }
+
+    fn play_job(o: play::Options) -> impl FnOnce() + Send + 'static {
+        move || {
+            let server = o.server.clone();
+            post(Msg::Playing(true));
+            let r = play::play(&o, Arc::new(worker_log));
+            post(Msg::Playing(false));
+            match r {
+                Ok(()) => {}
+                Err(PlayError::NeedTrust(fp)) => post(Msg::TrustAsk { server: server.clone(), fingerprint: fp, retry: Retry::Play }),
+                Err(PlayError::NeedLogin(why)) => {
+                    post(Msg::LoginState(None));
+                    worker_log(format!("{why} Enter your account name and password, then press Log in."));
+                }
+                Err(PlayError::KeyChanged { trusted, seen }) => post(Msg::KeyChanged { server: server.clone(), trusted, seen, retry: Retry::Play }),
+                Err(PlayError::AccessDenied(p)) => post(Msg::AccessDenied(p)),
+                Err(PlayError::Failed(e)) => worker_log(format!("ERROR: {e}")),
+            }
+            refresh_job(o.install.clone(), o.source_folder.clone(), Some(server))();
+        }
+    }
+
+    fn symbol_job(server: Server, sym: String) -> impl FnOnce() + Send + 'static {
+        move || {
+            let Some(l) = session::load().filter(|l| l.is_for(&server)) else {
+                return post(Msg::SymbolResult(Err("Log in first.".into())));
+            };
+            match client::set_symbol(&server, &l, &sym) {
+                Ok(m) => {
+                    post(Msg::SymbolResult(Ok(m)));
+                    // the login as the server now has it (with the new symbol)
+                    if let Ok(now) = client::check(&server, &l) {
+                        let _ = session::save(&now);
+                        post(Msg::LoginState(Some(now)));
+                    }
+                }
+                Err(p @ (Problem::Untrusted | Problem::Ended(_) | Problem::Connect(ConnectError::KeyChanged { .. }))) => {
+                    post(Msg::SymbolResult(Err(p.to_string())));
+                    report_problem(&server, p, Retry::SetSymbol(sym));
+                }
+                Err(p) => post(Msg::SymbolResult(Err(p.to_string()))),
+            }
+        }
+    }
+
+    fn run_retry(ui: &mut Ui, r: Retry) {
+        match r {
+            Retry::Login { name, pass } => match server_of(ui) {
+                Ok(s) => start_job(ui, login_job(s, name, pass)),
+                Err(e) => append_log(ui.log, &format!("Server: {e}")),
+            },
+            Retry::Play => on_play(ui),
+            Retry::SetSymbol(sym) => match server_of(ui) {
+                Ok(s) => start_job(ui, symbol_job(s, sym)),
+                Err(e) => append_log(ui.log, &format!("Server: {e}")),
+            },
+        }
+    }
+
+    fn on_login(ui: &mut Ui) {
+        let server = match server_of(ui) {
+            Ok(s) => s,
+            Err(e) => return append_log(ui.log, &format!("Server: {e}")),
+        };
+        let (name, pass) = (get_text(ui.account).trim().to_string(), get_text(ui.password));
+        if name.is_empty() || pass.is_empty() {
+            return append_log(ui.log, "Enter your account name and password, then press Log in.");
+        }
+        save_settings(ui);
+        append_log(ui.log, &format!("--- Log in to {} as {name} (encrypted)", server.http_authority()));
+        start_job(ui, login_job(server, name, pass));
+    }
+
+    fn on_logout(ui: &mut Ui) {
+        let server = server_of(ui).ok();
+        append_log(ui.log, "--- Log out");
+        start_job(ui, move || {
+            if let Some(l) = session::load() {
+                if let Some(s) = server.filter(|s| l.is_for(s)) {
+                    if let Err(e) = client::logout(&s, &l) {
+                        worker_log(format!("The server wasn't told ({e}); the login is forgotten on this PC anyway."));
+                    }
+                }
+            }
+            match session::clear() {
+                Ok(()) => worker_log("Logged out.".into()),
+                Err(e) => worker_log(format!("ERROR: {e}")),
+            }
+            post(Msg::LoginState(None));
+        });
+    }
+
+    fn on_play(ui: &mut Ui) {
+        let server = match server_of(ui) {
+            Ok(s) => s,
+            Err(e) => return append_log(ui.log, &format!("Server: {e}")),
         };
         let inst = install_path(ui);
         if !install::is_valid_install(&inst) {
-            append_log(ui.log, &install::explain_invalid(&inst));
-            return;
+            return append_log(ui.log, &install::explain_invalid(&inst));
         }
         save_settings(ui);
-        let cfg = Config::new(server);
-        let folder = ui.source_folder.clone();
-        // A fresh install has never downloaded the startup files. Say what to do instead of a log line.
-        let missing = sources::gather(&inst, folder.as_deref(), &mut |_| {}).missing();
-        if !missing.is_empty() {
-            append_log(ui.log, &format!("Missing originals: {}", missing.join(", ")));
-            message_box(
-                ui.hwnd,
-                &format!(
-                    "The game's original startup files are not on this PC yet (missing: {}).\n\nThis is normal on a fresh install: start the game once with an internet connection so it downloads them, then close it and Apply again. Or press \"Source folder...\" to pick a folder on this PC that has them.",
-                    missing.join(", ")
-                ),
-                MB_OK | MB_ICONWARNING,
-            );
-            return;
-        }
-        append_log(ui.log, &format!("--- Apply: server {}, game UDP port 25857", cfg.server.http_authority()));
-        start_job(ui, move || {
-            let originals = sources::gather(&inst, folder.as_deref(), &mut worker_log);
-            for (k, v) in &originals.files {
-                worker_log(format!("original {k}: {}", v.source));
-            }
-            match patcher::apply(&inst, TARGETS, &cfg, &originals, &mut worker_log) {
-                Ok(r) if r.remaining == 0 => worker_log(format!("Apply finished: the game now uses {}. The Network page in the game's menu shows it.", cfg.server.host)),
-                Ok(r) => worker_log(format!("Apply finished, but the game still uses {} original host reference(s) (see above).", r.remaining)),
-                Err(e) => report_error(&e),
-            }
-            refresh_job(inst, folder)();
-        });
+        let mut o = play::Options::new(inst, server);
+        o.source_folder = ui.source_folder.clone();
+        append_log(ui.log, &format!("--- Play on {}", o.server.http_authority()));
+        start_job(ui, play_job(o));
     }
 
     fn on_restore(ui: &mut Ui) {
@@ -309,9 +444,10 @@ mod gui {
         start_job(ui, move || {
             match patcher::restore(&inst, TARGETS, &mut worker_log) {
                 Ok(_) => worker_log("Restore finished: every patched file is byte-identical to the original (SHA-256 checked).".into()),
-                Err(e) => report_error(&e),
+                Err(Error::AccessDenied(p)) => post(Msg::AccessDenied(p)),
+                Err(e) => worker_log(format!("ERROR: {e}")),
             }
-            refresh_job(inst, folder)();
+            refresh_job(inst, folder, None)();
         });
     }
 
@@ -366,8 +502,7 @@ mod gui {
                 append_log(ui.log, &install::explain_invalid(&p));
             }
             save_settings(ui);
-            let job = refresh_job(p, ui.source_folder.clone());
-            start_job(ui, job);
+            refresh(ui);
         }
     }
 
@@ -376,8 +511,7 @@ mod gui {
             append_log(ui.log, &format!("Source folder: {}", p.display()));
             ui.source_folder = Some(p);
             save_settings(ui);
-            let job = refresh_job(install_path(ui), ui.source_folder.clone());
-            start_job(ui, job);
+            refresh(ui);
         }
     }
 
@@ -388,7 +522,7 @@ mod gui {
         save_settings(ui);
     }
 
-    /// "Set symbol": ask the server entered above to give the account the symbol. The server's answer (also "not
+    /// "Set symbol": ask the server, as the logged-in account, for the symbol. The server's answer (also "not
     /// allowed on this server") appears under the button and in the log.
     fn on_set_symbol(ui: &mut Ui) {
         if ui.busy {
@@ -398,7 +532,7 @@ mod gui {
             set_text(ui.sym_result, s);
             append_log(ui.log, &format!("Set symbol: {s}"));
         };
-        let server = match Server::parse_for_client(&get_text(ui.server)) {
+        let server = match server_of(ui) {
             Ok(s) => s,
             Err(e) => return say(ui, &format!("Server: {e}")),
         };
@@ -408,14 +542,13 @@ mod gui {
             SymbolCheck::Warning(wn) => return say(ui, &wn),
             SymbolCheck::Ok => {}
         }
-        let (name, pass) = (get_text(ui.account).trim().to_string(), get_text(ui.password));
-        if name.is_empty() || pass.is_empty() {
-            return say(ui, "Enter your account name and password.");
+        if !ui.logged_in {
+            return say(ui, "Log in first.");
         }
         save_settings(ui);
-        set_text(ui.sym_result, &format!("Asking {}...", server.host));
-        append_log(ui.log, &format!("--- Set symbol {sym} for {name} on {} (TCP port 80)", server.host));
-        start_job(ui, move || post(Msg::SymbolResult(symbol::set_symbol(&server, &name, &pass, &sym))));
+        set_text(ui.sym_result, &format!("Asking {}...", server.http_authority()));
+        append_log(ui.log, &format!("--- Set symbol {sym} on {}", server.http_authority()));
+        start_job(ui, symbol_job(server, sym));
     }
 
     fn on_access_denied(ui: &mut Ui, p: &Path) {
@@ -424,7 +557,10 @@ mod gui {
             append_log(ui.log, "Under Wine: make the game folder writable for your user (no elevation exists there).");
             return;
         }
-        let text = format!("Windows denied access to:\n{}\n\nChanging the game folder needs administrator rights. Restart Deermuda-Client-Patcher as administrator?", p.display());
+        let text = format!(
+            "Windows denied access to:\n{}\n\nSetting up the game folder needs administrator rights (once per server). Restart Deermuda-Client-Launcher as administrator?",
+            p.display()
+        );
         if message_box(ui.hwnd, &text, MB_YESNO | MB_ICONWARNING) == IDYES {
             save_settings(ui);
             if let Ok(exe) = std::env::current_exe() {
@@ -440,6 +576,16 @@ mod gui {
         }
     }
 
+    fn show_login(ui: &mut Ui, l: Option<&Login>) {
+        ui.logged_in = l.is_some();
+        match l {
+            Some(l) => set_text(ui.login_state, &format!("Logged in as {} (symbol {}). Press Play.", l.name, if l.symbol.is_empty() { "?" } else { &l.symbol })),
+            None => set_text(ui.login_state, "Not logged in."),
+        }
+        let busy = ui.busy;
+        set_busy(ui, busy);
+    }
+
     fn drain_queue() {
         // While a handler holds the UI state (e.g. a message box's modal loop), leave the messages queued; the
         // window procedure re-posts WM_APP_WORK when the handler returns.
@@ -451,7 +597,7 @@ mod gui {
             with_ui(|ui| match m {
                 Msg::Log(s) => append_log(ui.log, &s),
                 Msg::Status { summary, warnings } => {
-                    set_text(ui.status, &format!("Status: {summary}"));
+                    set_text(ui.status, &format!("Game: {summary}"));
                     for wn in warnings {
                         append_log(ui.log, &format!("warning: {wn}"));
                     }
@@ -459,6 +605,41 @@ mod gui {
                 Msg::Refs(n) => set_text(ui.refs, &if n == usize::MAX { String::new() } else { format!("Original hosts the game still uses: {n}") }),
                 Msg::Originals(s) => set_text(ui.originals, &s),
                 Msg::AccessDenied(p) => on_access_denied(ui, &p),
+                Msg::LoginState(l) => show_login(ui, l.as_ref()),
+                Msg::ClearPassword => set_text(ui.password, ""),
+                Msg::TrustAsk { server, fingerprint, retry } => {
+                    let text = format!(
+                        "This is the first time this launcher connects to {}. The server identifies itself with this key:\n\n{fingerprint}\n\nIf the server's operator published a fingerprint (on their website or Discord, for example), check that it is exactly the same. Trust this server?\n\nThe launcher remembers the key and refuses any other one for this server, so nobody can pretend to be it later.",
+                        server.http_authority()
+                    );
+                    if message_box(ui.hwnd, &text, MB_YESNO | MB_ICONQUESTION) == IDYES {
+                        match trust::set(&server, &fingerprint) {
+                            Ok(()) => {
+                                append_log(ui.log, &format!("Trusted {} ({fingerprint}).", server.http_authority()));
+                                ui.queued = Some(retry);
+                            }
+                            Err(e) => append_log(ui.log, &format!("ERROR: can't save the trusted key: {e}")),
+                        }
+                    } else {
+                        append_log(ui.log, "Not trusted: nothing was sent to the server.");
+                    }
+                }
+                Msg::KeyChanged { server, trusted, seen, retry } => {
+                    append_log(ui.log, &format!("WARNING: the key of {} has changed (trusted {trusted}, now {seen}). Nothing was sent.", server.http_authority()));
+                    let text = format!(
+                        "WARNING: the server {} now identifies itself with a different key.\n\nTrusted: {trusted}\nNow:     {seen}\n\nThis happens when the operator made a new key (for example after moving the server), but it is also what it looks like when someone pretends to be the server to catch your password. Nothing was sent.\n\nOnly trust the new key if the server's operator told you they changed it and published this fingerprint. Trust the new key?",
+                        server.http_authority()
+                    );
+                    if message_box(ui.hwnd, &text, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES {
+                        match trust::set(&server, &seen) {
+                            Ok(()) => {
+                                append_log(ui.log, &format!("Trusted the new key of {} ({seen}).", server.http_authority()));
+                                ui.queued = Some(retry);
+                            }
+                            Err(e) => append_log(ui.log, &format!("ERROR: can't save the trusted key: {e}")),
+                        }
+                    }
+                }
                 Msg::SymbolResult(r) => {
                     let (shown, logged) = match &r {
                         Ok(m) => (m.clone(), format!("Set symbol: server says: {m}")),
@@ -467,7 +648,16 @@ mod gui {
                     set_text(ui.sym_result, &shown);
                     append_log(ui.log, &logged);
                 }
-                Msg::Done => set_busy(ui, false),
+                Msg::Playing(p) => {
+                    ui.playing = p;
+                    set_text(ui.play, if p { "Playing..." } else { "Play" });
+                }
+                Msg::Done => {
+                    set_busy(ui, false);
+                    if let Some(r) = ui.queued.take() {
+                        run_retry(ui, r);
+                    }
+                }
             });
         }
     }
@@ -478,7 +668,9 @@ mod gui {
                 let id = (wp & 0xffff) as u16;
                 let code = ((wp >> 16) & 0xffff) as u32;
                 with_ui(|ui| match (id, code) {
-                    (ID_APPLY, BN_CLICKED) => on_apply(ui),
+                    (ID_PLAY, BN_CLICKED) => on_play(ui),
+                    (ID_LOGIN, BN_CLICKED) => on_login(ui),
+                    (ID_LOGOUT, BN_CLICKED) => on_logout(ui),
                     (ID_RESTORE, BN_CLICKED) => on_restore(ui),
                     (ID_VERIFY, BN_CLICKED) => on_verify(ui),
                     (ID_BROWSE, BN_CLICKED) => on_browse(ui),
@@ -487,6 +679,12 @@ mod gui {
                         let busy = ui.busy;
                         set_busy(ui, busy);
                     }
+                    (ID_SERVER, EN_KILLFOCUS) => {
+                        if !ui.busy {
+                            save_settings(ui);
+                            refresh(ui);
+                        }
+                    }
                     (ID_SYMBOL, EN_KILLFOCUS) => on_symbol_changed(ui),
                     (ID_ACCOUNT, EN_KILLFOCUS) => save_settings(ui),
                     (ID_SETSYM, BN_CLICKED) => on_set_symbol(ui),
@@ -494,8 +692,7 @@ mod gui {
                         let p = install_path(ui);
                         if !ui.busy && install::is_valid_install(&p) {
                             save_settings(ui);
-                            let job = refresh_job(p, ui.source_folder.clone());
-                            start_job(ui, job);
+                            refresh(ui);
                         }
                     }
                     _ => {}
@@ -519,16 +716,20 @@ mod gui {
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_CLOSE => {
-                let busy = with_ui(|ui| {
-                    if ui.busy {
+                let close = with_ui(|ui| {
+                    if ui.playing {
+                        let q = "The game is running. It logs in and saves your spells through this launcher: closing it now cuts the game off from the server.\n\nClose the launcher anyway?";
+                        message_box(ui.hwnd, q, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES
+                    } else if ui.busy {
                         append_log(ui.log, "Busy - please wait until the current operation finishes.");
+                        false
                     } else {
                         save_settings(ui);
+                        true
                     }
-                    ui.busy
                 })
                 .unwrap_or(false);
-                if !busy {
+                if close {
                     DestroyWindow(hwnd);
                 }
                 0
@@ -552,7 +753,7 @@ mod gui {
         unsafe {
             CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
             let hinst = GetModuleHandleW(std::ptr::null());
-            let class = w("deermuda-client-patcher-main");
+            let class = w("deermuda-client-launcher-main");
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 style: CS_HREDRAW | CS_VREDRAW,
@@ -582,11 +783,11 @@ mod gui {
                 GetStockObject(DEFAULT_GUI_FONT) as HFONT
             };
 
-            let (cw, ch) = (560, 566);
+            let (cw, ch) = (560, 600);
             let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
             let mut r = RECT { left: 0, top: 0, right: (cw as f32 * scale) as i32, bottom: (ch as f32 * scale) as i32 };
             AdjustWindowRectEx(&mut r, style, 0, 0);
-            let title = format!("Deermuda-Client-Patcher {}", env!("CARGO_PKG_VERSION"));
+            let title = format!("Deermuda-Client-Launcher {}", env!("CARGO_PKG_VERSION"));
             let hwnd = CreateWindowExW(0, class.as_ptr(), w(&title).as_ptr(), style, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, std::ptr::null_mut(), std::ptr::null_mut(), hinst, std::ptr::null());
             MAIN_HWND = hwnd as usize;
 
@@ -602,33 +803,39 @@ mod gui {
 
             c("STATIC", "Server:", st, 0, 12, 50, 90, 18, 0);
             let server_e = c("EDIT", "", ed, edge, 105, 47, 230, 23, ID_SERVER);
-            let apply = c("BUTTON", "Apply", bt, 0, 342, 46, 98, 25, ID_APPLY);
-            let restore = c("BUTTON", "Restore default", bt, 0, 446, 46, 102, 25, ID_RESTORE);
-            c("STATIC", "Host name or IPv4 address, no port (http:// is optional). The game always logs in on TCP port 80 and plays on UDP port 25857.", st, 0, 105, 74, 443, 32, 0);
+            c("STATIC", "Host name or IP address. Add :port only if the server's operator gives one.", st, 0, 342, 44, 206, 32, 0);
 
-            let originals = c("STATIC", "Originals: ...", st | SS_ENDELLIPSIS, 0, 105, 114, 336, 18, 0);
-            let folder = c("BUTTON", "Source folder...", bt, 0, 446, 110, 102, 24, ID_FOLDER);
+            c("STATIC", "Account:", st, 0, 12, 87, 90, 18, 0);
+            let account_e = c("EDIT", "", ed, edge, 105, 84, 140, 23, ID_ACCOUNT);
+            c("STATIC", "Password:", st, 0, 255, 87, 62, 18, 0);
+            let password_e = c("EDIT", "", ed | ES_PASSWORD, edge, 318, 84, 128, 23, ID_PASSWORD);
+            let login_b = c("BUTTON", "Log in", bt, 0, 452, 83, 96, 25, ID_LOGIN);
+            let login_state = c("STATIC", "Not logged in.", st | SS_ENDELLIPSIS, 0, 105, 114, 340, 18, ID_LOGINSTATE);
+            let logout_b = c("BUTTON", "Log out", bt, 0, 452, 111, 96, 24, ID_LOGOUT);
+            c("STATIC", "The password goes to the server encrypted, once. The launcher keeps a login token, never the password.", st, 0, 105, 136, 443, 32, 0);
 
-            c("STATIC", "Symbol (pictogram):", st, 0, 12, 147, 110, 18, 0);
-            let symbol_e = c("EDIT", "", ed, edge, 125, 144, 60, 23, ID_SYMBOL);
-            c("STATIC", "4 characters, e.g. AQet (2AQet: glyph set 2). Sent to the server above with Set symbol.", st, 0, 193, 141, 355, 32, 0);
+            let play_b = c("BUTTON", "Play", WS_TABSTOP | BS_DEFPUSHBUTTON, 0, 105, 172, 180, 34, ID_PLAY);
+            c("STATIC", "Sets up the game for the server (once), then starts it logged in.", st, 0, 295, 172, 253, 34, 0);
 
-            c("STATIC", "Account name:", st, 0, 12, 182, 110, 18, 0);
-            let account_e = c("EDIT", "", ed, edge, 125, 179, 140, 23, ID_ACCOUNT);
-            c("STATIC", "Password:", st, 0, 275, 182, 60, 18, 0);
-            let password_e = c("EDIT", "", ed | ES_PASSWORD, edge, 338, 179, 108, 23, ID_PASSWORD);
-            let setsym = c("BUTTON", "Set symbol", bt, 0, 452, 178, 96, 25, ID_SETSYM);
-            let sym_result = c("STATIC", "", st, 0, 125, 208, 423, 32, ID_SYMRESULT);
+            c("STATIC", "Symbol:", st, 0, 12, 222, 90, 18, 0);
+            let symbol_e = c("EDIT", "", ed, edge, 105, 219, 60, 23, ID_SYMBOL);
+            let setsym = c("BUTTON", "Set symbol", bt, 0, 172, 218, 96, 25, ID_SETSYM);
+            c("STATIC", "4 characters, e.g. AQet (2AQet: glyph set 2).", st, 0, 276, 222, 272, 18, 0);
+            let sym_result = c("STATIC", "", st, 0, 105, 247, 443, 32, ID_SYMRESULT);
 
-            let status = c("STATIC", "Status: reading the game files...", st | SS_PATHELLIPSIS, 0, 12, 248, 536, 18, 0);
-            let refs = c("STATIC", "", st, 0, 12, 270, 420, 18, 0);
-            let verify = c("BUTTON", "Verify", bt, 0, 462, 265, 86, 24, ID_VERIFY);
+            let status = c("STATIC", "Game: reading the game files...", st | SS_PATHELLIPSIS, 0, 12, 287, 430, 18, 0);
+            let restore = c("BUTTON", "Restore default", bt, 0, 446, 283, 102, 25, ID_RESTORE);
+            let refs = c("STATIC", "", st, 0, 12, 309, 330, 18, 0);
+            let folder = c("BUTTON", "Source folder...", bt, 0, 342, 312, 98, 24, ID_FOLDER);
+            let verify = c("BUTTON", "Verify", bt, 0, 446, 312, 102, 24, ID_VERIFY);
+            let originals = c("STATIC", "Originals: ...", st | SS_ENDELLIPSIS, 0, 12, 331, 330, 18, 0);
 
-            let log = c("EDIT", "", WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY, edge, 12, 297, 536, 257, 0);
+            let log = c("EDIT", "", WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY, edge, 12, 356, 536, 232, ID_LOG);
 
             SendMessageW(symbol_e, EM_SETLIMITTEXT, 5, 0);
             SendMessageW(account_e, EM_SETLIMITTEXT, 64, 0);
             SendMessageW(password_e, EM_SETLIMITTEXT, 128, 0);
+            SendMessageW(server_e, EM_SETLIMITTEXT, 200, 0);
             LOG_HWND.with(|c| c.set(log as usize));
 
             // Pre-fill: settings first, then detection.
@@ -654,23 +861,25 @@ mod gui {
                 symbol: symbol_e,
                 account: account_e,
                 password: password_e,
+                login_state,
                 sym_result,
                 status,
                 refs,
                 log,
-                apply,
-                buttons: vec![browse, restore, folder, verify, setsym],
+                play: play_b,
+                logout: logout_b,
+                buttons: vec![browse, restore, folder, verify, setsym, login_b],
                 source_folder,
                 busy: false,
-                scale,
+                playing: false,
+                logged_in: false,
+                queued: None,
             };
-            let _ = ui.scale;
-            append_log(log, &format!("Deermuda-Client-Patcher {} - game folder: {} ({how})", env!("CARGO_PKG_VERSION"), inst.display()));
+            append_log(log, &format!("Deermuda-Client-Launcher {} - game folder: {} ({how})", env!("CARGO_PKG_VERSION"), inst.display()));
             if install::is_wine() {
                 append_log(log, "Running under Wine.");
             }
-            let job = refresh_job(inst, ui.source_folder.clone());
-            start_job(&mut ui, job);
+            refresh(&mut ui);
             UI.with(|u| *u.borrow_mut() = Some(ui));
 
             ShowWindow(hwnd, SW_SHOWNORMAL);

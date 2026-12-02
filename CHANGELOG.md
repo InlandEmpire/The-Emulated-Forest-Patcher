@@ -1,8 +1,27 @@
 # Changelog
 
 Versions follow [semantic versioning](https://semver.org/) (0.x: minor = behaviour or format change, patch = fix).
-The version is set in `Cargo.toml` only; the window title, `deermuda-client-patcher-cli --version` and the exe
+The version is set in `Cargo.toml` only; the window title, `deermuda-client-launcher-cli --version` and the exe
 manifest take it from there.
+
+## 0.5.0 - 2026-12-02
+Now **Deermuda-Client-Launcher** (was Deermuda-Client-Patcher): `deermuda-client-launcher.exe` and
+`deermuda-client-launcher-cli.exe`, settings in `%APPDATA%\Deermuda-Client-Launcher` (the old settings are read once).
+Needs Deermuda 0.6.0 or newer.
+- **Log in** in the launcher, over TLS 1.3 to the server. The server's key (Ed25519, raw public key) is shown the
+  first time and pinned after that; a changed key is refused with a warning, and nothing is sent. The launcher keeps a
+  login token, never the password, encrypted for your Windows user (DPAPI). **Log out** ends it on the server.
+- **Play** replaces Apply: it sets up the game for the server if needed, sets the game's saved login (account name,
+  a placeholder password, log in directly, connect automatically) so the game logs in by itself, starts the bridge
+  and the game, and stops the bridge when the game has closed.
+- The **bridge**: the game's web requests now go to `127.0.0.77` (loopback), where the launcher forwards them to the
+  server over the pinned TLS connection, with the token in place of the password. Only the game's own requests are
+  forwarded; requests that look like a web page's are refused. Its log shows paths only.
+- Because of the bridge, the server may use any port (`host:port`); the Network page line shows it.
+- **Set symbol** uses the login (no password field for it) over the encrypted connection. The old Set symbol, which
+  sent the password in plain text, is gone.
+- Games set up by 0.4 and older (requests straight to the server) show as "by an older version": Play updates them.
+- CLI: `trust`, `login`, `logout`, `whoami`, `set-symbol`, `play`, `bridge`; developer `prefs`.
 
 ## 0.4.0 - 2026-12-02
 - **Set symbol**: choose your own symbol (pictogram) on the server you entered, with your account name and password.
